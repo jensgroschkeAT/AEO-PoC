@@ -1,0 +1,327 @@
+// End-to-end over the real step runner (tools/aeo/run.mjs): every step is its
+// own process on a "fresh runner", the state repository (ledger branch, agent
+// branch, stop signal) is a separate bare repository reached by push, as in
+// the workflow. Models are mocked inside the runner; no network.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync, execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, symlinkSync, rmSync, mkdirSync, cpSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Ledger, GitRefStore } from "../ledger.mjs";
+
+const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
+const RUN = join(ROOT, "tools/aeo/run.mjs");
+const git = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const HEAD = git(ROOT, ["rev-parse", "HEAD"]);
+const PO = "product-owner";
+let runCounter = 1000;
+
+function world(over = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "aeo-e2e-"));
+  const remote = join(dir, "state.git");
+  mkdirSync(remote); git(remote, ["init", "-q", "--bare"]);
+  git(remote, ["config", "receive.shallowUpdate", "true"]); // a CI checkout is shallow; the real remote already has the history
+  const w = {
+    dir, remote, n: 0, log: [],
+    env: {
+      PATH: process.env.PATH, HOME: process.env.HOME, AEO_MODE: "mock", AEO_ENABLED: "true", AEO_ALLOWED_STARTERS: PO, AEO_MOCK_BOOTSTRAP: "true", AEO_RUNNER_BILLED: "false",
+      AEO_STATE_REMOTE: remote, AEO_LEDGER_BRANCH: "aeo-ledger", AEO_ORDER: "poc-glossary", AEO_SCENARIO: "approve",
+      GITHUB_EVENT_NAME: "pull_request", GITHUB_ACTOR: PO, GITHUB_TRIGGERING_ACTOR: PO, GITHUB_SHA: HEAD, GITHUB_RUN_ID: String(++runCounter), GITHUB_RUN_ATTEMPT: "1", ...over,
+    },
+  };
+  w.step = (name, kind, extra = {}) => {
+    const work = join(dir, `job-${++w.n}`);
+    const outFile = join(work, "outputs");
+    mkdirSync(work, { recursive: true }); writeFileSync(outFile, "");
+    const r = spawnSync(process.execPath, [RUN, name, ...(kind ? [kind] : [])], { cwd: work, encoding: "utf8", env: { ...w.env, AEO_WORK: work, AEO_OUT: outFile, ...extra } });
+    const o = Object.fromEntries(readFileSync(outFile, "utf8").split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+    w.log.push(`${name}${kind ? " " + kind : ""}: ${r.status} ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
+    if (existsSync(join(work, "scratch"))) { try { git(ROOT, ["worktree", "remove", "--force", join(work, "scratch")]); } catch { /* gone */ } }
+    for (const b of git(ROOT, ["branch", "--list", "aeo/*", "--format=%(refname:short)"]).split("\n").filter((x) => /^aeo\/[0-9a-f]{16}$/.test(x))) git(ROOT, ["branch", "-D", "-q", b]);
+    return { status: r.status, out: o, text: r.stdout + r.stderr, work };
+  };
+  const peekDir = () => { const d = mkdtempSync(join(tmpdir(), "aeo-peek-")); git(d, ["init", "-q", "--bare"]); return d; };
+  w.direct = () => new Ledger(new GitRefStore(peekDir(), { remote }));
+  w.peek = () => w.direct().snapshot();
+  w.stop = () => git(remote, ["update-ref", "refs/heads/aeo-stop", git(remote, ["rev-parse", "refs/heads/aeo-ledger"])]); // the product owner creates the stop branch
+  w.show = (ref, path) => git(remote, ["show", `${ref}:${path}`]);
+  return w;
+}
+const baseOf = (a) => ({ AEO_KEY: a.out.key, AEO_FENCE: a.out.fence, AEO_LEDGER_GENESIS: a.out.genesis, AEO_MOCK_BOOTSTRAP: "false" });
+const fromAgent = (x, rid, dir) => ({ AEO_RID: rid, AEO_SENT: x.out.sent, AEO_NOSEND: x.out.nosend, AEO_OK: x.out.ok, AEO_USAGE: x.out.usage, AEO_COUNTED: x.out.counted, AEO_DIGEST: x.out.digest, AEO_ERROR: x.out.error, AEO_IN: dir });
+const forAgent = (base, g) => ({ ...base, AEO_RID: g.out.rid, AEO_CYCLE: g.out.cycle, AEO_GRANT: g.out.grant });
+
+/** Mirrors the workflow: authorize, then up to four cycles, then finalize. */
+function drive(w, hooks = {}) {
+  const a = w.step("authorize");
+  if (a.out.next !== "RUN") return { next: a.out.next ?? "REFUSED", a };
+  const base = baseOf(a);
+  let tip = a.out.tip, next = "REWORK", last;
+  for (let cycle = 0; cycle < 4 && next === "REWORK"; cycle++) {
+    const T = () => ({ ...base, AEO_LEDGER_TIP: tip });
+    const seq = (r) => { last = r; if (r.out.tip) tip = r.out.tip; return r.status === 0; };
+    const g1 = w.step("gate", "develop", T()); if (!seq(g1)) return { next: g1.out.next ?? "ERROR", last };
+    hooks.beforeDevelop?.(w, cycle);
+    const d = w.step("agent", "develop", { ...forAgent(base, g1), ...(hooks.developEnv?.(cycle) ?? {}) });
+    const inDir = join(w.dir, `in-${w.n}`); mkdirSync(inDir);
+    cpSync(join(d.work, "out/change.patch"), join(inDir, "change.patch"));
+    hooks.afterDevelop?.(w, inDir, base, d, g1);
+    const p = w.step("publish", null, { ...T(), ...fromAgent(d, g1.out.rid, inDir), ...(hooks.publishEnv?.(d) ?? {}) }); if (!seq(p)) return { next: p.out.next ?? "ERROR", last };
+    const g2 = w.step("gate", "review", T()); if (!seq(g2)) return { next: g2.out.next ?? "ERROR", last };
+    hooks.beforeReview?.(w, cycle);
+    const r = w.step("agent", "review", forAgent(base, g2));
+    const inV = join(w.dir, `in-${w.n}`); mkdirSync(inV);
+    cpSync(join(r.work, "out/verdict.json"), join(inV, "verdict.json"));
+    const v = w.step("verdict", null, { ...T(), ...fromAgent(r, g2.out.rid, inV) }); if (!seq(v)) return { next: v.out.next ?? "ERROR", last };
+    next = v.out.next;
+  }
+  const f = w.step("finalize", null, { AEO_LEDGER_GENESIS: base.AEO_LEDGER_GENESIS });
+  return { next, state: f.out.state, base, tip };
+}
+const money = (w) => { const s = w.peek(); return [s.budget.spentMicro, s.budget.reservedMicro, s.budget.locked, Object.keys(s.reservations).length]; };
+const order = (w) => w.peek().orders["poc-glossary"];
+const TARGET = "docs/aeo/poc/GLOSSARY.md";
+
+test("E1 approve: one cycle; only the target file on the agent branch; working repository untouched", () => {
+  const w = world();
+  const r = drive(w);
+  assert.deepEqual([r.next, r.state], ["APPROVED", "aeo:approved"], w.log.join("\n"));
+  assert.deepEqual(money(w), [2_360_000, 0, false, 2]);
+  const o = order(w);
+  assert.deepEqual([o.merge.wouldMerge, o.cumulative, o.reviewedSha], [false, [{ status: "A", path: TARGET }], o.headSha]);
+  assert.match(w.show(o.branch, TARGET), /Kill switch/);
+  assert.equal(/aeo\/[0-9a-f]{16}/.test(git(ROOT, ["branch", "--list", "aeo/*"])), false);
+});
+test("E2 real rework: the second patch edits the reviewed file on the reviewed head", () => {
+  const w = world({ AEO_SCENARIO: "rework" });
+  const r = drive(w);
+  assert.equal(r.next, "APPROVED", w.log.join("\n"));
+  const o = order(w);
+  assert.equal(o.cycles, 1);
+  assert.deepEqual(o.cumulative, [{ status: "A", path: TARGET }], "still exactly one file against the base");
+  assert.equal(git(w.remote, ["rev-list", "--count", `${HEAD}..${o.branch}`]), "2", "two commits, the second on top of the first");
+  assert.match(w.show(o.branch, TARGET), /- Kill switch/);
+  assert.doesNotMatch(w.show(`${o.branch}~1`, TARGET), /Kill switch/);
+  assert.deepEqual(money(w), [4_720_000, 0, false, 4]);
+});
+test("E2b a lenient reviewer cannot approve what the order's own check rejects", () => {
+  const w = world({ AEO_SCENARIO: "lenient-reviewer" });
+  const r = drive(w);
+  assert.equal(r.next, "APPROVED", w.log.join("\n"));
+  assert.equal(order(w).cycles, 1, "the missing term forced one rework although the reviewer said APPROVE");
+  assert.ok(w.log.some((l) => /rework requested/.test(l)));
+});
+test("E2c a second file inside the policy but outside the order is refused", () => {
+  const w = world({ AEO_SCENARIO: "extra-file" });
+  assert.equal(drive(w).next, "FAILED");
+  assert.match(order(w).reason, /the order allows exactly docs\/aeo\/poc\/GLOSSARY\.md/);
+  assert.equal(git(w.remote, ["for-each-ref", "refs/heads/aeo/"]), "", "nothing was published");
+});
+test("E3 reject escalates", () => {
+  const w = world({ AEO_SCENARIO: "reject" });
+  assert.equal(drive(w).next, "ESCALATED");
+  assert.equal(order(w).status, "aeo:escalated");
+});
+test("E4 endless rework stops after three cycles and escalates", () => {
+  const w = world({ AEO_SCENARIO: "rework-limit" });
+  const r = drive(w);
+  assert.equal(r.next, "ESCALATED", w.log.join("\n"));
+  assert.equal(order(w).cycles, 3);
+  assert.deepEqual(money(w), [9_440_000, 0, false, 8]);
+});
+test("E5 patch outside the policy fails; the model call stays charged", () => {
+  const w = world({ AEO_SCENARIO: "bad-path" });
+  assert.equal(drive(w).next, "FAILED");
+  assert.match(order(w).reason, /protected directory/);
+  assert.deepEqual(money(w), [1_560_000, 0, false, 1]);
+});
+test("E6 tampered artefact: digest mismatch, extra file, symlink", () => {
+  let w = world({ AEO_SCENARIO: "tamper" });
+  assert.equal(drive(w).next, "FAILED"); assert.match(order(w).reason, /digest mismatch/);
+  w = world();
+  assert.equal(drive(w, { afterDevelop: (_, d) => writeFileSync(join(d, "extra.sh"), "#!/bin/sh") }).next, "FAILED");
+  assert.match(order(w).reason, /exactly one file/);
+  w = world();
+  assert.equal(drive(w, { afterDevelop: (_, d) => { rmSync(join(d, "change.patch")); symlinkSync("/etc/passwd", join(d, "change.patch")); } }).next, "FAILED");
+  assert.match(order(w).reason, /not a regular file/);
+});
+test("E7 cost overrun locks the budget; the next start is refused", () => {
+  const w = world({ AEO_SCENARIO: "overrun" });
+  assert.equal(drive(w).next, "FAILED");
+  assert.deepEqual(money(w).slice(0, 3), [7_000_000, 0, true]);
+  w.env.AEO_SCENARIO = "approve"; w.env.AEO_MOCK_BOOTSTRAP = "false"; w.env.GITHUB_RUN_ID = "next";
+  assert.equal(drive(w).next, "REFUSED");
+});
+test("E8 a free-text verdict fails the order", () => {
+  const w = world({ AEO_SCENARIO: "bad-verdict" });
+  assert.equal(drive(w).next, "FAILED");
+  assert.match(order(w).reason, /verdict is not JSON/);
+});
+test("E9 stop: switch off at start; live stop signal set after the reservation stops the call in the same run", () => {
+  let w = world({ AEO_ENABLED: "false" });
+  assert.equal(drive(w).next, "STOPPED");
+  w = world();
+  const r = drive(w, { beforeDevelop: (x) => x.stop() }); // AEO_ENABLED stays "true" for every job of this run
+  assert.equal(r.next, "STOPPED", w.log.join("\n"));
+  assert.ok(w.log.some((l) => /agent develop: 0 .*no request \(kill-switch\)/.test(l)), w.log.join("\n"));
+  assert.deepEqual(money(w), [0, 0, false, 1], "reservation released, nothing spent");
+  assert.equal(order(w).status, "aeo:stopped");
+  w = world();
+  assert.equal(drive(w, { beforeReview: (x) => x.stop() }).next, "STOPPED");
+  assert.deepEqual(money(w).slice(0, 2), [1_560_000, 0], "the development call stays charged, the review call never happened");
+});
+test("E10 re-run: neither the gate nor the agent job can act a second time", () => {
+  const w = world();
+  const a = w.step("authorize"); const base = baseOf(a);
+  const g = w.step("gate", "develop", base);
+  // GitHub re-runs a single job with the outputs of the earlier attempt and a higher run attempt.
+  const again = w.step("agent", "develop", { ...forAgent(base, g), GITHUB_RUN_ATTEMPT: "2" });
+  assert.deepEqual([again.out.sent, again.out.nosend], ["false", "rerun"]);
+  const noAttempt = w.step("agent", "develop", { ...forAgent(base, g), GITHUB_RUN_ATTEMPT: "" });
+  assert.equal(noAttempt.out.nosend, "rerun");
+  const gateAgain = w.step("gate", "develop", { ...base, GITHUB_RUN_ATTEMPT: "2" });
+  assert.equal(gateAgain.status, 1);
+  assert.equal(order(w).status, "aeo:failed", "fail closed");
+  assert.deepEqual(money(w).slice(0, 2), [4_000_000, 0], "the held reservation is charged in full");
+  assert.equal(w.step("authorize", null, { GITHUB_RUN_ATTEMPT: "2" }).out.next, "REFUSED");
+});
+test("E10b missing or contradictory agent outputs are never taken as proof that nothing was sent", () => {
+  for (const tweak of [{ AEO_SENT: "" }, { AEO_SENT: "false", AEO_NOSEND: "" }, { AEO_SENT: "false", AEO_NOSEND: "because" }, { AEO_SENT: "maybe" }]) {
+    const w = world();
+    const r = drive(w, { publishEnv: () => tweak });
+    assert.equal(r.next, "FAILED", JSON.stringify(tweak));
+    assert.deepEqual(money(w).slice(0, 2), [4_000_000, 0], JSON.stringify(tweak));
+  }
+  const w = world(); // sent, but the usage did not arrive
+  assert.equal(drive(w, { publishEnv: () => ({ AEO_USAGE: "" }) }).next, "FAILED");
+  assert.deepEqual(money(w).slice(0, 3), [4_000_000, 0, true]);
+});
+test("E11 stale run: another commit or another run id is refused", () => {
+  for (const over of [{ GITHUB_SHA: "0".repeat(40) }, { GITHUB_RUN_ID: "another-run" }]) {
+    const w = world();
+    const a = w.step("authorize");
+    const r = w.step("gate", "develop", { ...baseOf(a), ...over });
+    assert.equal(r.status, 1);
+    assert.match(r.text, /content or approval changed|stale run/);
+    assert.equal(money(w)[3], 0);
+  }
+});
+test("E12 ledger deleted during the run: no new budget, the run stops, the agent sends nothing", () => {
+  const w = world();
+  const a = w.step("authorize"); const base = baseOf(a);
+  const g = w.step("gate", "develop", base);
+  git(w.remote, ["update-ref", "-d", "refs/heads/aeo-ledger"]);
+  assert.equal(w.step("agent", "develop", forAgent(base, g)).out.nosend, "ledger");
+  const r = w.step("gate", "review", base);
+  assert.equal(r.status, 1);
+  assert.match(r.text, /ledger not found/);
+  assert.equal(git(w.remote, ["for-each-ref"]), "");
+});
+test("E13 ledger rolled back during the run is detected", () => {
+  const w = world();
+  const a = w.step("authorize"); const base = baseOf(a);
+  const g = w.step("gate", "develop", { ...base, AEO_LEDGER_TIP: a.out.tip });
+  git(w.remote, ["update-ref", "refs/heads/aeo-ledger", a.out.tip]);
+  assert.match(w.step("gate", "review", { ...base, AEO_LEDGER_TIP: g.out.tip }).text, /rolled back/);
+});
+test("E14 recovery: only for a proven-ended run, charges in full, fences the old run, calls no model", () => {
+  const w = world({ GITHUB_EVENT_NAME: "workflow_dispatch" });
+  const a = w.step("authorize"); const base = baseOf(a);
+  const g = w.step("gate", "develop", base);
+  const rec = (extra) => w.step("recover", null, { AEO_LEDGER_GENESIS: a.out.genesis, AEO_MOCK_BOOTSTRAP: "false", GITHUB_RUN_ID: "recovery-run", ...extra });
+  assert.match(rec({ AEO_OLD_RUN_ID: w.env.GITHUB_RUN_ID, AEO_OLD_RUN_STATUS: "in_progress" }).text, /not proven to have ended/);
+  assert.match(rec({ AEO_OLD_RUN_ID: "wrong", AEO_OLD_RUN_STATUS: "completed" }).text, /not proven to have ended/);
+  assert.equal(rec({ AEO_OLD_RUN_ID: w.env.GITHUB_RUN_ID, AEO_OLD_RUN_STATUS: "completed" }).status, 0);
+  assert.deepEqual(money(w).slice(0, 2), [4_000_000, 0]);
+  const late = w.step("agent", "develop", forAgent(base, g)); // the old agent job wakes up after recovery
+  assert.deepEqual([late.out.sent, late.out.nosend], ["false", "ledger"]);
+  assert.match(w.step("gate", "review", base).text, /fenced/);
+});
+test("E15 budget exhausted: the reservation is refused before any call; runner minutes are booked up front", () => {
+  let w = world();
+  const a = w.step("authorize");
+  w.direct().charge(42_000_000, "earlier runs");
+  assert.equal(w.step("gate", "develop", baseOf(a)).out.next, "FAILED");
+  assert.match(order(w).reason, /budget: needs 4000000, remaining 3000000/);
+  w = world({ AEO_RUNNER_BILLED: "" }); // billed unless stated otherwise
+  w.step("authorize");
+  assert.deepEqual([money(w)[0], w.peek().charges.at(-1).reason.startsWith("runner bound")], [1_320_000, true]);
+});
+test("E16 identity: foreign starter, foreign re-run, foreign trigger", () => {
+  for (const over of [{ GITHUB_ACTOR: "intruder", GITHUB_TRIGGERING_ACTOR: "intruder" }, { GITHUB_TRIGGERING_ACTOR: "someone-who-clicked-re-run" }, { GITHUB_EVENT_NAME: "issue_comment" }, { GITHUB_EVENT_NAME: "push" }, { GITHUB_EVENT_NAME: "pull_request_target" }, { GITHUB_EVENT_NAME: "schedule" }]) {
+    const w = world(over);
+    assert.equal(w.step("authorize").status, 1, JSON.stringify(over));
+    assert.equal(git(w.remote, ["for-each-ref"]), "", "no ledger is created by a refused start");
+  }
+});
+test("E17 parallel and repeated starts", () => {
+  const w = world();
+  w.step("authorize");
+  w.env.AEO_MOCK_BOOTSTRAP = "false";
+  assert.equal(w.step("authorize").out.next, "REFUSED", "second start while running");
+  const done = world();
+  drive(done);
+  done.env.AEO_MOCK_BOOTSTRAP = "false";
+  assert.equal(done.step("authorize").out.next, "NOOP", "same order, same content, already approved");
+  assert.equal(money(done)[3], 2);
+});
+const REAL = { AEO_MODE: "real", GITHUB_EVENT_NAME: "workflow_dispatch", AEO_DEFAULT_BRANCH: "main", GITHUB_REF: "refs/heads/main", AEO_APPROVED_SHA: HEAD, AEO_MOCK_BOOTSTRAP: "false" };
+test("E18 real mode: only by dispatch, on the default branch, at the released commit, with the recorded ledger", () => {
+  assert.match(world({ ...REAL, GITHUB_EVENT_NAME: "pull_request" }).step("authorize").text, /real mode needs workflow_dispatch/);
+  assert.match(world({ ...REAL, GITHUB_REF: "refs/heads/feature" }).step("authorize").text, /only on the default branch/);
+  assert.match(world({ ...REAL, GITHUB_REF: "refs/tags/main" }).step("authorize").text, /only on the default branch/);
+  assert.match(world({ ...REAL, AEO_APPROVED_SHA: "f".repeat(40) }).step("authorize").text, /not the released one/);
+  assert.match(world({ ...REAL, AEO_APPROVED_SHA: "" }).step("authorize").text, /not the released one/);
+  assert.match(world(REAL).step("authorize").text, /needs the recorded ledger genesis/);
+  assert.match(world({ ...REAL, AEO_LEDGER_GENESIS: "abc" }).step("authorize").text, /ledger not found/);
+});
+test("E18b bootstrap happens once: not twice, not after a deletion, not once a genesis was recorded", () => {
+  const w = world(REAL);
+  const b = w.step("bootstrap");
+  assert.equal(b.status, 0, b.text);
+  assert.match(w.step("bootstrap").text, /already exists/);
+  git(w.remote, ["update-ref", "-d", "refs/heads/aeo-ledger"]); // deleted by mistake or on purpose
+  assert.match(w.step("bootstrap", null, { AEO_LEDGER_GENESIS_RECORDED: b.out.genesis }).text, /never created again/);
+  assert.equal(git(w.remote, ["for-each-ref"]), "");
+  // someone re-creates it without the guard: the recorded genesis exposes it
+  w.step("bootstrap");
+  assert.match(w.step("authorize", null, { AEO_LEDGER_GENESIS: b.out.genesis }).text, /genesis differs/);
+});
+test("E18c real run without API key: nothing is sent, nothing is spent", () => {
+  const w = world(REAL);
+  const b = w.step("bootstrap");
+  w.env.AEO_LEDGER_GENESIS = b.out.genesis;
+  const r = drive(w);
+  assert.equal(r.next, "FAILED", w.log.join("\n"));
+  assert.match(order(w).reason, /develop request was not sent \(no-key\)/);
+  assert.deepEqual(money(w), [0, 0, false, 1]);
+});
+test("E19 real mode accepts only the released policy and only orders with exact target files", () => {
+  const src = JSON.parse(readFileSync(join(ROOT, "tools/aeo/orders/poc-glossary.json"), "utf8"));
+  const tmp = (id, change) => { const f = join(ROOT, `tools/aeo/orders/${id}.json`); writeFileSync(f, JSON.stringify({ ...src, id, ...change })); return f; };
+  const a = tmp("e2e-other-policy", { policy: "docs-general" }), b = tmp("e2e-no-expect", { expect: undefined });
+  try {
+    assert.match(world({ ...REAL, AEO_LEDGER_GENESIS: "x", AEO_ORDER: "e2e-other-policy" }).step("authorize").text, /not released for real runs/);
+    assert.match(world({ ...REAL, AEO_LEDGER_GENESIS: "x", AEO_ORDER: "e2e-no-expect" }).step("authorize").text, /exact target files/);
+  } finally { rmSync(a); rmSync(b); }
+});
+test("E20 state artefact for the pull-request mock: restores ledger and agent branch, refuses anything odd", () => {
+  const w = world();
+  drive(w);
+  const pack = w.step("state-out");
+  const copy = (name) => { const d = join(w.dir, name); cpSync(join(pack.work, "state"), d, { recursive: true }); return d; };
+  const restored = join(w.dir, "restored.git");
+  assert.equal(w.step("state-in", null, { AEO_STATE_REMOTE: restored, AEO_IN: copy("in-ok") }).status, 0);
+  assert.equal(git(restored, ["rev-parse", "refs/heads/aeo-ledger"]), git(w.remote, ["rev-parse", "refs/heads/aeo-ledger"]));
+  assert.match(git(restored, ["for-each-ref", "--format=%(refname)"]), /refs\/heads\/aeo\/[0-9a-f]{16}/);
+  const again = w.step("state-out", null, { AEO_STATE_REMOTE: restored });
+  assert.equal(again.status, 0, "a restored state can be handed on again");
+  let bad = copy("in-extra"); writeFileSync(join(bad, "run.sh"), "#!/bin/sh");
+  assert.equal(w.step("state-in", null, { AEO_STATE_REMOTE: join(w.dir, "x1.git"), AEO_IN: bad }).status, 1);
+  bad = copy("in-link"); rmSync(join(bad, "state.bundle")); symlinkSync("/etc/passwd", join(bad, "state.bundle"));
+  assert.equal(w.step("state-in", null, { AEO_STATE_REMOTE: join(w.dir, "x2.git"), AEO_IN: bad }).status, 1);
+  bad = copy("in-shallow"); writeFileSync(join(bad, "state.shallow"), "../../etc/passwd\n");
+  assert.equal(w.step("state-in", null, { AEO_STATE_REMOTE: join(w.dir, "x3.git"), AEO_IN: bad }).status, 1);
+});

@@ -1,0 +1,8 @@
+{
+  "name": "docs-poc",
+  "allow": ["docs/aeo/poc/**"],
+  "maxFiles": 5,
+  "maxBytes": 50000,
+  "allowDelete": false,
+  "automerge": false
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AEO review verdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "reviewedSha", "findings"],
+  "properties": {
+    "verdict": { "enum": ["APPROVE", "REWORK", "REJECT"] },
+    "reviewedSha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "findings": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 500 } }
+  }
+}

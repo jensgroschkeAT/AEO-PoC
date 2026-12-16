@@ -1,0 +1,15 @@
+{
+  "id": "poc-glossary",
+  "policy": "docs-poc",
+  "title": "Glossary for the AEO proof of concept",
+  "body": "Create docs/aeo/poc/GLOSSARY.md. Define these five terms in one sentence each, as a Markdown list in English: order, policy, ledger, verdict, kill switch. Do not change any other file.",
+  "acceptance": [
+    "docs/aeo/poc/GLOSSARY.md exists and is valid Markdown",
+    "exactly the five terms order, policy, ledger, verdict, kill switch are defined, one sentence each",
+    "no file outside docs/aeo/poc/GLOSSARY.md is changed"
+  ],
+  "expect": {
+    "files": ["docs/aeo/poc/GLOSSARY.md"],
+    "mustContain": { "docs/aeo/poc/GLOSSARY.md": ["order", "policy", "ledger", "verdict", "kill switch"] }
+  }
+}

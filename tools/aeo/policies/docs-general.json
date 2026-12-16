@@ -1,0 +1,8 @@
+{
+  "name": "docs-general",
+  "allow": ["docs/aeo/**"],
+  "maxFiles": 10,
+  "maxBytes": 200000,
+  "allowDelete": false,
+  "automerge": false
+}

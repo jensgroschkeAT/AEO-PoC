@@ -1,0 +1,62 @@
+// Properties of the two workflow files that must never regress.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { render } from "../gen-workflows.mjs";
+
+const read = (n) => readFileSync(fileURLToPath(new URL(`../../../.github/workflows/${n}`, import.meta.url)), "utf8");
+const orch = read("aeo-orchestrator.yml"), mock = read("aeo-mock.yml");
+/** Splits a workflow into its jobs (two-space indented keys under "jobs:"). */
+const jobs = (text) => Object.fromEntries(text.split(/\njobs:\n/)[1].split(/\n(?=  [a-z0-9_]+:\n)/).map((j) => [j.match(/^ {2}([a-z0-9_]+):/)[1], j]));
+
+test("W1 the checked-in workflow files are exactly what the generator produces", () => {
+  const g = render();
+  assert.equal(orch, g["aeo-orchestrator.yml"]);
+  assert.equal(mock, g["aeo-mock.yml"]);
+});
+test("W2 the orchestrator starts only by dispatch; the mock only on pull requests", () => {
+  assert.match(orch, /\non:\n  workflow_dispatch:\n/);
+  for (const t of ["pull_request", "issue_comment", "issues:", "push:", "schedule:", "workflow_run", "repository_dispatch", "pull_request_target"]) assert.equal(orch.split("\njobs:\n")[0].includes(`  ${t}`), false, t);
+  assert.match(mock, /\non:\n  pull_request:\n/);
+  assert.equal(mock.includes("workflow_dispatch"), false);
+});
+test("W3 the pull-request mock references no secret, no environment and has no write permission", () => {
+  assert.equal(/secrets\./.test(mock), false);
+  assert.equal(/\benvironment:/.test(mock), false);
+  assert.equal(/contents: write|pull-requests:|issues:|actions:|id-token:/.test(mock), false);
+  assert.equal(/github\.token|GH_TOKEN/.test(mock), false, "not even the job token is used");
+});
+test("W4 agent jobs are read-only; model keys appear only there, only for real mode, behind the environment", () => {
+  for (const [id, j] of Object.entries(jobs(orch))) {
+    const isAgent = /_(develop|review)$/.test(id);
+    if (isAgent) {
+      assert.match(j, /permissions:\n {6}contents: read\n/, id);
+      assert.match(j, /environment: \$\{\{ inputs\.mode == 'real' && 'aeo-live' \|\| '' \}\}/, id);
+      assert.match(j, /(ANTHROPIC|OPENAI)_API_KEY: \$\{\{ inputs\.mode == 'real' && secrets\.(ANTHROPIC|OPENAI)_API_KEY \|\| '' \}\}/, id);
+    } else if (id !== "preflight") {
+      assert.equal(/secrets\./.test(j), false, `${id} must not see a model key`);
+    }
+    assert.equal(/pull-requests:|issues: write|id-token:/.test(j), false, id);
+  }
+  assert.equal((orch.match(/secrets\./g) ?? []).length, 4 * 2 + 2, "eight agent jobs and the preflight");
+});
+test("W5 the kill switch is read by every job itself and never handed down as an output", () => {
+  for (const [id, j] of Object.entries(jobs(orch))) assert.match(j, /AEO_ENABLED: \$\{\{ vars\.AEO_ENABLED \}\}/, id);
+  assert.equal(/outputs\.enabled|outputs\.starters/.test(orch), false);
+});
+test("W6 actions are pinned to full commits, credentials are not persisted, every job has a timeout", () => {
+  for (const text of [orch, mock]) {
+    for (const u of text.match(/uses: .*/g)) assert.match(u, /@[0-9a-f]{40} # v\d/, u);
+    assert.equal((text.match(/actions\/checkout@/g) ?? []).length, (text.match(/persist-credentials: false/g) ?? []).length);
+    for (const [id, j] of Object.entries(jobs(text))) assert.match(j, /timeout-minutes: 10\n/, id);
+  }
+});
+test("W7 nothing labels, comments or merges", () => {
+  for (const text of [orch, mock]) assert.equal(/gh pr |gh issue |pulls\/|\/merge|add-label|labels:/.test(text), false);
+});
+test("W8 the job count matches the runner bound booked per run", () => {
+  const perRun = Object.keys(jobs(orch)).filter((id) => !["bootstrap", "preflight", "recover"].includes(id)).length;
+  assert.equal(perRun, 22);
+  assert.match(readFileSync(fileURLToPath(new URL("../run.mjs", import.meta.url)), "utf8"), /JOBS_PER_RUN = 22, JOB_TIMEOUT_MIN = 10/);
+});
