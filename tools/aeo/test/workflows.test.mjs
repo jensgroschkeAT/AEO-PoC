@@ -60,3 +60,21 @@ test("W8 the job count matches the runner bound booked per run", () => {
   assert.equal(perRun, 22);
   assert.match(readFileSync(fileURLToPath(new URL("../run.mjs", import.meta.url)), "utf8"), /JOBS_PER_RUN = 22, JOB_TIMEOUT_MIN = 10/);
 });
+
+test("W9 remote access stays in the job's state directory: no persisted or global credential, every remote call goes through it", () => {
+  for (const text of [orch, mock]) {
+    assert.equal(/persist-credentials: true|git config --global|credential\.helper|git remote set-url/.test(text), false);
+    assert.equal((text.match(/uses: actions\/checkout@/g) ?? []).length, (text.match(/persist-credentials: false/g) ?? []).length);
+  }
+  assert.equal(/extraheader/.test(mock), false);
+  for (const l of orch.split("\n").filter((x) => x.includes("extraheader"))) assert.match(l, /git -C "\$RUNNER_TEMP\/ledger" config http\.https:\/\/github\.com\/\.extraheader /);
+  const run = readFileSync(fileURLToPath(new URL("../run.mjs", import.meta.url)), "utf8");
+  const remoteCalls = run.split("\n").filter((l) => l.includes("git(") && l.includes("remote()") && !l.includes('"bundle"'));
+  assert.equal(remoteCalls.length >= 6, true);
+  for (const l of remoteCalls) assert.match(l, /git\((obj|dir|objects\(\)), \[/, l.trim());
+});
+test("W10 a dispatched mock run checks that its throw-away branches are really gone", () => {
+  const fin = jobs(orch).finalize;
+  assert.match(fin, /The throw-away branches must be gone\n\s+if: always\(\) && inputs\.mode == 'mock'/);
+  assert.match(fin, /ls-remote "\$AEO_STATE_REMOTE" "refs\/heads\/\$AEO_LEDGER_BRANCH" "refs\/heads\/aeo\/\$AEO_KEY"\)"\n\s+if \[ -n "\$left" \]; then .*exit 1; fi/);
+});

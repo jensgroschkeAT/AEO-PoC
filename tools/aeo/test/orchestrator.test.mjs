@@ -4,6 +4,7 @@ import { symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runOrder, parseVerdict, automergeDecision, orderKey, orderDigest } from "../orchestrator.mjs";
 import { sha256 } from "../validate-patch.mjs";
+import { gitDiagnostic } from "../publisher.mjs";
 import { POLICY, PO, newFilePatch, makeOrder, simAgents, setup, trustedFor, devOut, M } from "./helpers.mjs";
 
 const GOOD = newFilePatch("docs/aeo/poc/GLOSSARY.md", ["# Glossary", "", "Term: meaning"]);
@@ -341,4 +342,23 @@ test("F7 a verdict that fails the schema is never published", async () => {
   const s = setup();
   await run(s, simAgents({ patches: [GOOD], verdicts: ["LGTM, merge it"] }));
   assert.equal(s.verdicts.length, 0);
+});
+
+test("F8 git diagnostics keep the reason and drop anything credential-like", () => {
+  const sha = "e68dcd5c20ed4563c261e66897b2a17d1e834724";
+  const tok = "ghs_" + "A1b2C3d4E5".repeat(4), b64 = Buffer.from(`x-access-token:${tok}`).toString("base64");
+  const e = Object.assign(new Error("Command failed: git push"), { stderr: [
+    `remote: Permission to owner/repo.git denied to someone.`,
+    `fatal: unable to access 'https://x-access-token:${tok}@github.com/owner/repo.git/': The requested URL returned error: 403`,
+    `http.extraheader AUTHORIZATION: basic ${b64}`, `Authorization: Bearer ${tok}`, `commit ${sha} rejected`, "",
+  ].join("\n") });
+  const d = gitDiagnostic(e);
+  for (const secret of [tok, b64, tok.slice(4)]) assert.equal(d.includes(secret), false, d);
+  assert.match(d, /Permission to owner\/repo\.git denied/);
+  assert.match(d, /https:\/\/\*\*\*@github\.com\/owner\/repo\.git/);
+  assert.match(d, /error: 403/);
+  assert.equal(d.includes(sha), true, "commit ids stay readable");
+  assert.equal(d.includes("\n"), false);
+  assert.equal(gitDiagnostic(new Error("plain reason")), "plain reason");
+  assert.equal(gitDiagnostic({ stderr: "x".repeat(10) + " " + "word ".repeat(200) }).length, 301);
 });

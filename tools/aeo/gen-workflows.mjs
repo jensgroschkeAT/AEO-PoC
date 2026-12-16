@@ -251,7 +251,12 @@ ${mock ? `    - name: The mock run must end approved after exactly one rework
       if: always() && inputs.mode == 'mock'
       run: |
         git -C "$AEO_LEDGER_DIR" push -q "$AEO_STATE_REMOTE" ":refs/heads/$AEO_LEDGER_BRANCH" || true
-        git -C "$AEO_LEDGER_DIR" push -q "$AEO_STATE_REMOTE" ":refs/heads/aeo/$AEO_KEY" || true`}`);
+        git -C "$AEO_LEDGER_DIR" push -q "$AEO_STATE_REMOTE" ":refs/heads/aeo/$AEO_KEY" || true
+    - name: The throw-away branches must be gone
+      if: always() && inputs.mode == 'mock'
+      run: |
+        left="$(git -C "$AEO_LEDGER_DIR" ls-remote "$AEO_STATE_REMOTE" "refs/heads/$AEO_LEDGER_BRANCH" "refs/heads/aeo/$AEO_KEY")"
+        if [ -n "$left" ]; then echo "left behind:"; echo "$left" | cut -f2; exit 1; fi`}`);
 
   // --- one-time and maintenance actions (dispatch only) -------------------------
   if (!mock) {

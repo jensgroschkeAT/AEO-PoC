@@ -25,6 +25,7 @@ const WORK = resolve(env.AEO_WORK ?? join(env.RUNNER_TEMP ?? ".", "aeo-work"));
 const REAL_POLICIES = ["docs-poc"]; // the only policy released for real runs
 const STOP_REF = "refs/heads/aeo-stop"; // live stop signal: this branch exists = stop
 const JOBS_PER_RUN = 22, JOB_TIMEOUT_MIN = 10;
+const IN_REF = "refs/aeo/in", OUT_REF = "refs/aeo/out"; // transfer refs inside the state directory of one job
 
 const git = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 }).trim();
 const out = (k, v) => { const f = env.AEO_OUT ?? env.GITHUB_OUTPUT; if (f) appendFileSync(f, `${k}=${String(v ?? "").replace(/[\r\n]/g, " ")}\n`); };
@@ -280,12 +281,24 @@ const steps = {
     const scratch = join(WORK, "scratch");
     const cycle = c.entry.cycles;
     const branch = publisher.branchFor(c.entry.key);
-    let pub, problems;
+    let pub, problems, step = "prepare the working copy";
     try {
       git(ROOT, ["worktree", "add", "-q", "--detach", scratch, c.order.baseSha]);
-      const remoteHead = (git(scratch, ["ls-remote", remote(), `refs/heads/${branch}`]).split(/\s+/)[0]) || null;
+      // Only the state directory of this job can reach the remote (its access lives in that directory's
+      // configuration). The checkout and the scratch tree carry no access, so every remote call goes
+      // through it and commits move between the two locally.
+      const obj = objects();
+      step = "read the agent branch";
+      const remoteHead = (git(obj, ["ls-remote", remote(), `refs/heads/${branch}`]).split(/\s+/)[0]) || null;
       if (cycle === 0 ? remoteHead : remoteHead !== c.entry.headSha) throw new Error("agent branch is not at the last reviewed commit");
-      if (remoteHead) git(scratch, ["fetch", "-q", remote(), `refs/heads/${branch}:refs/heads/${branch}`]);
+      if (remoteHead) {
+        step = "fetch the agent branch";
+        git(obj, ["fetch", "-q", "--update-shallow", ROOT, `+HEAD:${IN_REF}-base`]); // so that only the commits above the base are transferred
+        git(obj, ["fetch", "-q", remote(), `+refs/heads/${branch}:${IN_REF}`]);
+        if (git(obj, ["rev-parse", IN_REF]) !== remoteHead) throw new Error("agent branch moved while it was fetched");
+        git(scratch, ["fetch", "-q", "--update-shallow", obj, `${IN_REF}:refs/heads/${branch}`]);
+      }
+      step = "apply the patch";
       pub = publisher.publish({ workdir: scratch, baseSha: c.order.baseSha, key: c.entry.key, cycle, patch, files: check.files, expectHead: cycle === 0 ? null : c.entry.headSha });
       if (JSON.stringify(pub.changedFiles) !== JSON.stringify(check.files)) throw new Error("published files differ from validated files");
       for (const f of pub.cumulative) {
@@ -296,8 +309,13 @@ const steps = {
       for (const f of pub.cumulative.filter((x) => x.status !== "D")) if (!f.path.endsWith(".md") || readFileSync(join(scratch, f.path), "utf8").trim() === "") throw new Error(`static check failed for ${f.path}`);
       problems = acceptance(c.policy.expect, pub.cumulative, (p) => (existsSync(join(scratch, p)) ? readFileSync(join(scratch, p), "utf8") : null));
       if (problems.some((p) => p.startsWith("changed files are") || p === "a file was deleted")) throw new Error(problems[0]);
-      git(scratch, ["push", "-q", remote(), `${pub.headSha}:refs/heads/${branch}`]); // plain push, never forced
-    } catch (e) { c.fail(`publish: ${String(e.message).split("\n")[0]}`); }
+      // Hand over exactly the validated commit to the state directory and push it from there.
+      step = "hand over the validated commit";
+      git(obj, ["fetch", "-q", "--update-shallow", ROOT, `+refs/heads/${branch}:${OUT_REF}`]);
+      if (git(obj, ["rev-parse", OUT_REF]) !== pub.headSha) throw new Error("handed-over commit is not the validated one");
+      step = "push the agent branch";
+      git(obj, ["push", "-q", remote(), `${pub.headSha}:refs/heads/${branch}`]); // plain push, never forced
+    } catch (e) { c.fail(`publish (${step}): ${publisher.gitDiagnostic(e)}`); }
     c.ledger.setStatus(c.order.id, "aeo:in-review", { headSha: pub.headSha, cumulative: pub.cumulative, branch, acceptance: problems }, c.fence);
     out("head_sha", pub.headSha); out("branch", branch); tip(c.st);
     say(`aeo:in-review: ${pub.headSha.slice(0, 7)} on ${branch}; deterministic acceptance: ${problems.length ? problems.join("; ") : "passed"}`);

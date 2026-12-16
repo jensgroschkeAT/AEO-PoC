@@ -17,6 +17,7 @@ const git = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8", st
 const HEAD = git(ROOT, ["rev-parse", "HEAD"]);
 const PO = "product-owner";
 let runCounter = 1000;
+const SCOPED_URL = "aeo-scoped://state"; // an address git can resolve only with the state directory's configuration
 
 function world(over = {}) {
   const dir = mkdtempSync(join(tmpdir(), "aeo-e2e-"));
@@ -31,11 +32,16 @@ function world(over = {}) {
       GITHUB_EVENT_NAME: "pull_request", GITHUB_ACTOR: PO, GITHUB_TRIGGERING_ACTOR: PO, GITHUB_SHA: HEAD, GITHUB_RUN_ID: String(++runCounter), GITHUB_RUN_ATTEMPT: "1", ...over,
     },
   };
+  w.scoped = over.AEO_STATE_REMOTE === SCOPED_URL;
   w.step = (name, kind, extra = {}) => {
     const work = join(dir, `job-${++w.n}`);
     const outFile = join(work, "outputs");
     mkdirSync(work, { recursive: true }); writeFileSync(outFile, "");
-    const r = spawnSync(process.execPath, [RUN, name, ...(kind ? [kind] : [])], { cwd: work, encoding: "utf8", env: { ...w.env, AEO_WORK: work, AEO_OUT: outFile, ...extra } });
+    // As in the dispatched workflow: access to the remote exists only in the configuration of this job's
+    // state directory. Here the "access" is the rule that resolves the remote's address at all.
+    const scoped = w.scoped ? { AEO_LEDGER_DIR: join(work, "ledger") } : {};
+    if (w.scoped) { mkdirSync(scoped.AEO_LEDGER_DIR); git(scoped.AEO_LEDGER_DIR, ["init", "-q", "--bare"]); git(scoped.AEO_LEDGER_DIR, ["config", `url.${remote}.insteadOf`, SCOPED_URL]); }
+    const r = spawnSync(process.execPath, [RUN, name, ...(kind ? [kind] : [])], { cwd: work, encoding: "utf8", env: { ...w.env, AEO_WORK: work, AEO_OUT: outFile, ...scoped, ...extra } });
     const o = Object.fromEntries(readFileSync(outFile, "utf8").split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
     w.log.push(`${name}${kind ? " " + kind : ""}: ${r.status} ${(r.stderr || r.stdout).trim().split("\n").pop()}`);
     if (existsSync(join(work, "scratch"))) { try { git(ROOT, ["worktree", "remove", "--force", join(work, "scratch")]); } catch { /* gone */ } }
@@ -324,4 +330,38 @@ test("E20 state artefact for the pull-request mock: restores ledger and agent br
   assert.equal(w.step("state-in", null, { AEO_STATE_REMOTE: join(w.dir, "x2.git"), AEO_IN: bad }).status, 1);
   bad = copy("in-shallow"); writeFileSync(join(bad, "state.shallow"), "../../etc/passwd\n");
   assert.equal(w.step("state-in", null, { AEO_STATE_REMOTE: join(w.dir, "x3.git"), AEO_IN: bad }).status, 1);
+});
+
+// ---- publisher access (dispatch run failed at the push of the agent branch) ---------------------
+test("E26 the remote is reachable only from the job's state directory: approve and rework still publish", () => {
+  // Without that directory's configuration the address does not resolve at all, as an unauthenticated push does not.
+  assert.throws(() => git(ROOT, ["ls-remote", SCOPED_URL]));
+  for (const [scenario, commits, spent] of [["approve", "1", 2_360_000], ["rework", "2", 4_720_000]]) {
+    const w = world({ AEO_STATE_REMOTE: SCOPED_URL, AEO_SCENARIO: scenario });
+    const r = drive(w);
+    assert.deepEqual([r.next, r.state], ["APPROVED", "aeo:approved"], w.log.join("\n"));
+    const o = order(w);
+    assert.equal(git(w.remote, ["rev-parse", `refs/heads/${o.branch}`]), o.headSha, "the validated commit is on the remote");
+    assert.equal(git(w.remote, ["rev-list", "--count", `${HEAD}..${o.branch}`]), commits);
+    assert.deepEqual(o.cumulative, [{ status: "A", path: TARGET }]);
+    assert.deepEqual(money(w), [spent, 0, false, scenario === "approve" ? 2 : 4]);
+    assert.deepEqual(git(w.remote, ["for-each-ref", "--format=%(refname)"]).split("\n").sort(), ["refs/heads/aeo-ledger", `refs/heads/${o.branch}`], "nothing but the ledger and the agent branch reaches the remote");
+  }
+});
+test("E27 a failed push is recorded with git's own message, without anything credential-like", () => {
+  const FAKE = "gh" + "s_" + "0a1B2c3D4e".repeat(4); // token-shaped, assembled here so that no such literal is in the file
+  const w = world({ AEO_STATE_REMOTE: SCOPED_URL });
+  const r = drive(w, { publishEnv: () => { // the remote refuses the agent branch, as a server does for a push it does not accept
+    writeFileSync(join(w.remote, "hooks", "pre-receive"), `#!/bin/sh\nwhile read o n r; do case \"$r\" in refs/heads/aeo/*) echo \"refused: no permission for $r (token ${FAKE})\" >&2; exit 1;; esac; done\n`, { mode: 0o755 });
+    return {};
+  } });
+  assert.equal(r.next, "FAILED", w.log.join("\n"));
+  const o = order(w);
+  assert.equal(o.status, "aeo:failed");
+  assert.match(o.reason, /^publish \(push the agent branch\): /);
+  assert.doesNotMatch(o.reason, /^publish \(push the agent branch\): Command failed/, "git's message, not only the command line");
+  assert.match(o.reason, /refused: no permission for refs\/heads\/aeo\//);
+  assert.equal(o.reason.includes(FAKE) || o.reason.includes(FAKE.slice(4)), false);
+  assert.equal(o.reason.length <= 340, true);
+  assert.deepEqual(money(w).slice(1), [0, false, 1], "development is settled, nothing stays reserved");
 });
