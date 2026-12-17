@@ -292,12 +292,6 @@ ${ind(stateRemote, 4)}
         echo "AEO_OLD_RUN_STATUS=$(gh api "repos/${x("github.repository")}/actions/runs/$AEO_OLD_RUN_ID" --jq .status)" >> "$GITHUB_ENV"
     - run: node tools/aeo/run.mjs recover`);
     // Both maintenance jobs below wait for the approval of the protected environment. They reference no secret.
-    const oldRunEnded = `    - name: The old run must have ended
-      env:
-        GH_TOKEN: ${x("github.token")}
-      run: |
-        case "$AEO_OLD_RUN_ID" in ''|*[!0-9]*) echo "old_run_id must be a number"; exit 1;; esac
-        echo "AEO_OLD_RUN_STATUS=$(gh api "repos/${x("github.repository")}/actions/runs/$AEO_OLD_RUN_ID" --jq .status)" >> "$GITHUB_ENV"`;
     const maintenance = (job) => job.replace(`    AEO_MODE: ${x("inputs.mode")}\n`, "").replace("  timeout-minutes: 10\n", "  timeout-minutes: 10\n  environment: aeo-live\n");
     jobs.push(`${maintenance(head("correct", "correct (re-price one booking made at the maximum; no model call, no unlock)", null, "inputs.action == 'correct'", true, `
   AEO_MODE: real
@@ -311,21 +305,10 @@ ${ind(stateRemote, 4)}
   steps:
 ${ind(setup, 4)}
 ${ind(stateRemote, 4)}
-${oldRunEnded}
-    - name: The usage must be the one the old run reported for this reservation
+    - name: Job logs of the old run (read as data, written unchanged to this job's temporary directory)
       env:
-        GH_TOKEN: ${x("github.token")}
-      run: |
-        case "$AEO_USAGE" in ''|*[!A-Za-z0-9+/=]*) echo "usage must be the base64 value of the old run"; exit 1;; esac
-        case "$AEO_COUNTED" in ''|*[!0-9]*) echo "counted must be a number"; exit 1;; esac
-        found=false
-        for job in $(gh api "repos/${x("github.repository")}/actions/runs/$AEO_OLD_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion != "skipped") | .id'); do
-          gh api "repos/${x("github.repository")}/actions/jobs/$job/logs" > "$RUNNER_TEMP/old-job.log" 2>/dev/null || continue
-          one() { sed -n "s/^.* $1: \\\\([A-Za-z0-9+\\/=:-]*\\\\)[[:space:]]*\$/\\\\1/p" "$RUNNER_TEMP/old-job.log" | sort -u; }
-          if [ "$(one AEO_RID)" = "$AEO_RID" ] && [ "$(one AEO_USAGE)" = "$AEO_USAGE" ] && [ "$(one AEO_COUNTED)" = "$AEO_COUNTED" ]; then found=true; fi
-        done
-        rm -f "$RUNNER_TEMP/old-job.log"
-        echo "AEO_USAGE_IN_OLD_RUN=$found" >> "$GITHUB_ENV"
+        AEO_READ_TOKEN: ${x("github.token")}
+      run: node tools/aeo/run.mjs old-run-logs
     - run: node tools/aeo/run.mjs correct`);
     jobs.push(`${maintenance(head("unlock", "unlock (lift a budget lock; no model call)", null, "inputs.action == 'unlock'", true, `
   AEO_MODE: real

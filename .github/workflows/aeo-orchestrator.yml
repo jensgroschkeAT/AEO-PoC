@@ -1486,26 +1486,10 @@ jobs:
           git -C "$RUNNER_TEMP/ledger" config http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           echo "AEO_LEDGER_DIR=$RUNNER_TEMP/ledger" >> "$GITHUB_ENV"
           echo "AEO_STATE_REMOTE=https://github.com/${{ github.repository }}.git" >> "$GITHUB_ENV"
-      - name: The old run must have ended
+      - name: Job logs of the old run (read as data, written unchanged to this job's temporary directory)
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          case "$AEO_OLD_RUN_ID" in ''|*[!0-9]*) echo "old_run_id must be a number"; exit 1;; esac
-          echo "AEO_OLD_RUN_STATUS=$(gh api "repos/${{ github.repository }}/actions/runs/$AEO_OLD_RUN_ID" --jq .status)" >> "$GITHUB_ENV"
-      - name: The usage must be the one the old run reported for this reservation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          case "$AEO_USAGE" in ''|*[!A-Za-z0-9+/=]*) echo "usage must be the base64 value of the old run"; exit 1;; esac
-          case "$AEO_COUNTED" in ''|*[!0-9]*) echo "counted must be a number"; exit 1;; esac
-          found=false
-          for job in $(gh api "repos/${{ github.repository }}/actions/runs/$AEO_OLD_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion != "skipped") | .id'); do
-            gh api "repos/${{ github.repository }}/actions/jobs/$job/logs" > "$RUNNER_TEMP/old-job.log" 2>/dev/null || continue
-            one() { sed -n "s/^.* $1: \\([A-Za-z0-9+\/=:-]*\\)[[:space:]]*$/\\1/p" "$RUNNER_TEMP/old-job.log" | sort -u; }
-            if [ "$(one AEO_RID)" = "$AEO_RID" ] && [ "$(one AEO_USAGE)" = "$AEO_USAGE" ] && [ "$(one AEO_COUNTED)" = "$AEO_COUNTED" ]; then found=true; fi
-          done
-          rm -f "$RUNNER_TEMP/old-job.log"
-          echo "AEO_USAGE_IN_OLD_RUN=$found" >> "$GITHUB_ENV"
+          AEO_READ_TOKEN: ${{ github.token }}
+        run: node tools/aeo/run.mjs old-run-logs
       - run: node tools/aeo/run.mjs correct
 
   unlock:

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Ledger, GitRefStore } from "../ledger.mjs";
+import { createHash } from "node:crypto";
 
 const ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const RUN = join(ROOT, "tools/aeo/run.mjs");
@@ -430,6 +431,19 @@ test("E32 the usage of the first real request settles at its real cost and locks
   assert.match(r2.last.text, /develop usage not priced: speed is not standard/);
 });
 
+const OLD_REPO = "example-owner/example-repo";
+const PUBLISH_LOG = readFileSync(fileURLToPath(new URL("./fixtures/old-run-publish-job.txt", import.meta.url)));
+let logDirs = 0;
+/** Writes a directory of fetched job logs with its list, as fetchOldRunLogs does. */
+function oldRunLogs(base, { runId, repo = OLD_REPO, status = "completed", logs = [[11, "authorize", Buffer.from("2026-12-17T09:59:00.0000000Z start\n")], [154212751782, "publish", PUBLISH_LOG]], tamper } = {}) {
+  const dir = join(base, `old-run-logs-${++logDirs}`);
+  mkdirSync(dir);
+  const jobs = logs.map(([id, name, bytes]) => { writeFileSync(join(dir, `job-${id}.log`), bytes); return { id, name, conclusion: "failure", bytes: bytes.byteLength, sha256: createHash("sha256").update(bytes).digest("hex"), file: `job-${id}.log` }; });
+  writeFileSync(join(dir, "manifest.json"), JSON.stringify({ repo, runId, status, conclusion: "failure", jobs }));
+  tamper?.(dir);
+  return dir;
+}
+
 /** The real ledger as the first real run left it: one model request booked at its maximum, the budget locked. */
 function lockedWorld() {
   const w = world(REAL);
@@ -442,13 +456,15 @@ function lockedWorld() {
   l.reserve(rid, "poc-glossary", 4_000_000, fence, { runId: oldRun, runAttempt: "1", kind: "develop", cycle: 0 });
   l.settle(rid, null, { outcome: "model-request-sent" });
   l.setStatus("poc-glossary", "aeo:failed", { reason: "budget locked after develop" }, fence);
-  const proof = { AEO_RID: rid, AEO_OLD_RUN_ID: oldRun, AEO_OLD_RUN_STATUS: "completed", AEO_USAGE: b64(FIRST_USAGE), AEO_COUNTED: FIRST_COUNTED, AEO_USAGE_IN_OLD_RUN: "true", GITHUB_RUN_ID: "maintenance" };
+  // The job logs of the ended run as the step "old-run-logs" leaves them: the real publish log and one other job.
+  const logsDir = (over = {}) => oldRunLogs(w.dir, { runId: oldRun, ...over });
+  const proof = { AEO_RID: rid, AEO_OLD_RUN_ID: oldRun, AEO_OLD_RUN_LOGS: logsDir(), AEO_USAGE: b64(FIRST_USAGE), AEO_COUNTED: FIRST_COUNTED, GITHUB_REPOSITORY: OLD_REPO, GITHUB_RUN_ID: "maintenance" };
   const history = () => git(w.remote, ["rev-list", "refs/heads/aeo-ledger"]).split("\n");
-  return { w, rid, oldRun, proof, history };
+  return { w, rid, oldRun, proof, history, logsDir };
 }
 
 test("E33 correction: shows first, writes only on confirmation, appends, changes no earlier booking and does not unlock", () => {
-  const { w, rid, proof, history } = lockedWorld();
+  const { w, rid, proof, history, logsDir } = lockedWorld();
   const before = w.peek(), commits = history();
   assert.deepEqual([before.budget.spentMicro, before.budget.locked, before.reservations[rid].state], [4_000_000, true, "settled-unknown-cost"]);
   // Without confirmation: the amount is shown, nothing is written.
@@ -459,11 +475,18 @@ test("E33 correction: shows first, writes only on confirmation, appends, changes
   assert.deepEqual(w.peek(), before);
   // Everything that is not exactly this case is refused, and nothing is written.
   for (const [over, why] of [[{ AEO_CONFIRM: "12465" }, /confirm does not match/], [{ AEO_CONFIRM: "1" }, /confirm does not match/],
-    [{ AEO_CONFIRM: "12466", AEO_USAGE_IN_OLD_RUN: "false" }, /log of the ended run does not show/], [{ AEO_CONFIRM: "12466", AEO_USAGE_IN_OLD_RUN: "" }, /log of the ended run does not show/],
-    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_STATUS: "in_progress" }, /not proven to have ended/], [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_ID: "1" }, /not proven to have ended/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_LOGS: join(w.dir, "nothing-here") }, /no evidence: the logs of the ended run were not fetched/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_LOGS: logsDir({ status: "in_progress" }) }, /not proven to have ended/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_LOGS: logsDir({ runId: "1" }) }, /not those of the run this reservation was made in/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_ID: "1" }, /not those of the run this reservation was made in/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_LOGS: logsDir({ repo: "someone/else" }) }, /from another repository/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_LOGS: logsDir({ logs: [[11, "authorize", Buffer.from("2026-12-17T09:59:00.0000000Z start\n")]] }) }, /were fetched \(1 job log\(s\)\), but none shows this usage/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_LOGS: logsDir({ tamper: (d) => writeFileSync(join(d, "job-154212751782.log"), "changed") }) }, /no evidence: log of job 154212751782 is not the file that was fetched/],
+    [{ AEO_CONFIRM: "12466", AEO_COUNTED: "763" }, /but none shows this usage and this count/],
     [{ AEO_CONFIRM: "12466", AEO_RID: "83773e68ac03da9e:a1:review:0" }, /unknown reservation/], [{ AEO_CONFIRM: "12466", AEO_ORDER: "other-order" }, /does not belong to this order/],
     [{ AEO_CONFIRM: "12466", AEO_COUNTED: "" }, /usage and the count/], [{ AEO_CONFIRM: "12466", AEO_USAGE: "not base64 !" }, /usage and the count/],
-    [{ AEO_USAGE: b64({ ...FIRST_USAGE, speed: "fast" }) }, /not priced: speed is not standard/], [{ AEO_USAGE: b64({ untrusted: "x" }) }, /not priced: unknown field 'untrusted'/],
+    // A usage the old run did not report is refused before it is priced, whatever it says.
+    [{ AEO_USAGE: b64({ ...FIRST_USAGE, speed: "fast" }) }, /but none shows this usage and this count/], [{ AEO_USAGE: b64({ input_tokens: 1, output_tokens: 1 }) }, /but none shows this usage/],
     [{ AEO_CONFIRM: "12466", GITHUB_EVENT_NAME: "pull_request" }, /real mode needs workflow_dispatch/], [{ AEO_CONFIRM: "12466", GITHUB_ACTOR: "stranger" }, /not an authorised starter/],
     [{ AEO_CONFIRM: "12466", AEO_APPROVED_SHA: "f".repeat(40) }, /not the released one/], [{ AEO_CONFIRM: "12466", AEO_MODE: "mock" }, /real ledger only/]]) {
     const r = w.step("correct", null, { ...proof, ...over });
@@ -482,7 +505,9 @@ test("E33 correction: shows first, writes only on confirmation, appends, changes
   assert.equal(after.corrections.length, 1);
   const c = after.corrections[0];
   assert.deepEqual([c.reservationId, c.bookedMicro, c.correctedMicro, c.deltaMicro, c.by, c.version], [rid, 4_000_000, 12_466, -3_987_534, PO, after.version]);
-  assert.match(c.evidence, /^log of run 50026243855; usage sha256 [0-9a-f]{64}; count 762; priced by [0-9a-f]{12}$/);
+  assert.match(c.evidence, /^run 50026243855 job 154212751782 log sha256 [0-9a-f]{64}; usage sha256 [0-9a-f]{64}; count 762; priced by [0-9a-f]{12}$/);
+  assert.ok(c.evidence.includes(createHash("sha256").update(PUBLISH_LOG).digest("hex")), "the correction names the very log it rests on");
+  assert.match(done.text, /evidence: job 154212751782 of run 50026243855 reports this reservation, usage and count/);
   assert.equal(Ledger.effectiveMicro(after, rid), 12_466);
   assert.deepEqual(history().slice(1), commits, "every earlier version is still there, in the same order");
   assert.equal(after.version, before.version + 1);
@@ -540,4 +565,23 @@ test("E35 a lock that is the budget itself cannot be lifted, and a correction ne
   assert.match(w.step("unlock", null, { AEO_CONFIRM: "45500000", AEO_NOTE: "an attempt to lift a lock that is the budget", GITHUB_RUN_ID: "m" }).text, /spend exceeds the usable budget; it cannot be unlocked/);
   assert.equal(w.peek().budget.locked, true);
   assert.equal(w.step("correct", null, { ...proof, AEO_CONFIRM: "12466" }).status, 0, "a correction is still possible and may bring the spend back under the limit");
+});
+
+test("E36 fetching the logs of an old run: same gates as every maintenance step; a failed fetch is said plainly and leaves no evidence", () => {
+  const { w, proof } = lockedWorld();
+  const before = w.peek();
+  const dir = join(w.dir, "fetched");
+  const step = (over = {}) => w.step("old-run-logs", null, { AEO_OLD_RUN_ID: "50026243855", AEO_OLD_RUN_LOGS: dir, GITHUB_REPOSITORY: OLD_REPO, GITHUB_RUN_ID: "maintenance", ...over });
+  for (const [over, why] of [[{}, /could not fetch the logs of run 50026243855: no token to read the old run with/], [{ AEO_READ_TOKEN: "t", AEO_OLD_RUN_ID: "50026243855; id" }, /could not fetch the logs of run 50026243855; id: old_run_id must be a number/],
+    [{ AEO_READ_TOKEN: "t", AEO_OLD_RUN_ID: "" }, /old_run_id must be a number/], [{ AEO_READ_TOKEN: "t", GITHUB_REPOSITORY: "" }, /repository name not usable/],
+    [{ AEO_READ_TOKEN: "t", GITHUB_EVENT_NAME: "pull_request" }, /real mode needs workflow_dispatch/], [{ AEO_READ_TOKEN: "t", GITHUB_ACTOR: "stranger" }, /not an authorised starter/], [{ AEO_READ_TOKEN: "t", AEO_APPROVED_SHA: "f".repeat(40) }, /not the released one/]]) {
+    const r = step(over);
+    assert.notEqual(r.status, 0, JSON.stringify(over));
+    assert.match(r.text, why, JSON.stringify(over));
+  }
+  assert.equal(existsSync(dir), false, "nothing was written");
+  // Without fetched logs the correction has no evidence - it does not fall back to anything.
+  const c = w.step("correct", null, { ...proof, AEO_OLD_RUN_LOGS: dir, AEO_CONFIRM: "12466" });
+  assert.match(c.text, /no evidence: the logs of the ended run were not fetched \(step old-run-logs did not run or failed\)/);
+  assert.deepEqual(w.peek(), before, "the ledger is untouched");
 });

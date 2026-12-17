@@ -89,9 +89,14 @@ test("W11 correcting a booking and lifting a lock are separate dispatched action
     assert.match(j[id], new RegExp(`run: node tools/aeo/run\\.mjs ${id}\\n?$`), id);
     assert.equal(/needs:/.test(j[id]), false, `${id} is never a step of a run`);
   }
-  // The correction proves from the old run's own log that the usage is the reported one, before anything is priced.
-  assert.match(j.correct, /AEO_USAGE_IN_OLD_RUN=\$found/);
-  assert.ok(j.correct.indexOf("AEO_USAGE_IN_OLD_RUN") < j.correct.indexOf("run.mjs correct"));
+  // The correction fetches the old run's logs as data, in a step of its own, before anything is priced.
+  // No command-line tool and no text filter stands between the log and the code that reads it.
+  assert.match(j.correct, /run: node tools\/aeo\/run\.mjs old-run-logs\n\s+- run: node tools\/aeo\/run\.mjs correct/);
+  assert.equal(/gh api|gh run|\bsed\b|\bgrep\b|\bcurl\b|2>\/dev\/null|\|\| continue|AEO_USAGE_IN_OLD_RUN|AEO_OLD_RUN_STATUS/.test(j.correct), false);
+  assert.match(j.correct, /AEO_READ_TOKEN: \$\{\{ github\.token \}\}\n\s+run: node tools\/aeo\/run\.mjs old-run-logs/, "the read token is given to the fetching step only");
+  assert.equal((j.correct.match(/AEO_READ_TOKEN/g) ?? []).length, 1);
+  assert.match(j.correct, /permissions:\n {6}contents: write\n {6}actions: read\n/);
+  assert.equal(/AEO_READ_TOKEN|old-run-logs/.test(j.unlock), false);
   assert.equal(/run\.mjs unlock/.test(j.correct) || /run\.mjs correct/.test(j.unlock), false, "one job never does both");
   assert.match(orch, /options: \[run, bootstrap, preflight, recover, correct, unlock\]/);
 });
