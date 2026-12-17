@@ -1,5 +1,5 @@
 {
-  "version": 12,
+  "version": 13,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -17,14 +17,15 @@
   "orders": {
     "poc-glossary": {
       "key": "6ae161077a9bc4be",
-      "status": "running",
+      "status": "aeo:failed",
       "cycles": 0,
       "attempt": 2,
       "headSha": null,
       "history": [
         "running",
         "aeo:failed",
-        "running"
+        "running",
+        "aeo:failed"
       ],
       "maxCycles": 1,
       "cumulative": [],
@@ -39,7 +40,8 @@
         "policy": "docs-poc",
         "mode": "real",
         "runId": "50089474272"
-      }
+      },
+      "reason": "publish (apply the patch): patch does not apply: error: corrupt patch at /tmp/aeo-patch-GmqpKx/change.patch:12"
     }
   },
   "reservations": {
