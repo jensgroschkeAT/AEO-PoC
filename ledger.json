@@ -1,5 +1,5 @@
 {
-  "version": 8,
+  "version": 9,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -16,30 +16,16 @@
   },
   "orders": {
     "poc-glossary": {
-      "key": "83773e68ac03da9e",
-      "status": "aeo:failed",
+      "key": "6ae161077a9bc4be",
+      "status": "running",
       "cycles": 0,
-      "attempt": 1,
+      "attempt": 2,
       "headSha": null,
       "history": [
         "running",
         "aeo:failed"
       ],
-      "maxCycles": 1,
-      "cumulative": [],
-      "findings": [],
-      "run": {
-        "approval": {
-          "by": "jensgroschkeAT",
-          "orderDigest": "e0cbffb818744c4389a106a584d3fb3c7ee4a906f26a0d0d7ef4b809d7445d9c",
-          "revision": "48cff76e67e523a882b439237ff1392aa527fb64"
-        },
-        "codeSha": "48cff76e67e523a882b439237ff1392aa527fb64",
-        "policy": "docs-poc",
-        "mode": "real",
-        "runId": "50026243855"
-      },
-      "reason": "budget locked after develop"
+      "maxCycles": 1
     }
   },
   "reservations": {
