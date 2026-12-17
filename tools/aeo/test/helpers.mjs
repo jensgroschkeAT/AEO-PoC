@@ -35,8 +35,8 @@ export function makeOrder(repo, over = {}) {
   return { id: "order-1", title: "Glossary", body: "Add a glossary.", acceptance: ["five terms"], baseSha: repo.baseSha, ...over };
 }
 
-export const DEV_USAGE = { input_tokens: 500000, output_tokens: 56000 }; // 1.56 USD on the dev model
-export const REV_USAGE = { input_tokens: 300000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 320000 }; // 0.80 USD
+export const DEV_USAGE = { input_tokens: 500000, output_tokens: 56000 }; // 1.716 USD on the dev model (1.56 plus the regional uplift)
+export const REV_USAGE = { input_tokens: 200000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 40000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 240000 }; // 0.80 USD
 export const devOut = (n) => ({ input_tokens: 0, output_tokens: n });
 export const M = (usd) => (typeof usd === "number" ? Math.round(usd * 1e6) : usd);
 /** Test convenience: limits given in USD become integer micro-USD. */

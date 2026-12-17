@@ -121,7 +121,13 @@ export async function runOrder({ order, trusted, policy, config, ledger, agents,
     if (!on()) { ledger.abort(rid, { requestSent: false }); return { stopped: true }; }
     let out;
     try { out = await withTimeout(call()); }
-    catch (e) { ledger.abort(rid, { requestSent: e?.requestSent !== false }); return { error: e?.message ?? "agent error" }; }
+    catch (e) {
+      // Released only when it is certain that nothing at all was sent. A count that was or may have
+      // been sent is not free; this in-process core has no size for it and books the reservation.
+      const nothingSent = e?.requestSent === false && ["no-key", "input-limit"].includes(e?.nosend);
+      ledger.abort(rid, { requestSent: !nothingSent, outcome: nothingSent ? "nothing-sent" : "not-proven-unsent" });
+      return { error: e?.message ?? "agent error" };
+    }
     const settled = ledger.settle(rid, costMicro(config.model[kind], out?.usage, config.prices));
     if (settled.locked) return { error: `budget locked after ${kind}: ${ledger.snapshot().budget.lockReason}` };
     return { out };

@@ -120,9 +120,9 @@ test("F5 runner and setup costs count against the same budget", () => {
   assert.equal(l.charge(3, "setup").locked, true);
 });
 test("F5 cost comes from the price table and trusted usage only", () => {
-  assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 500000, output_tokens: 56000 }), 1_560_000);
-  const oa = (o) => ({ input_tokens: 300000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 320000, ...o });
-  assert.equal(costMicro("gpt-6.1-sol", oa()), 800_000);
+  assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 500000, output_tokens: 56000 }), 1_716_000);
+  const oa = (o) => ({ input_tokens: 200000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 40000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 240000, ...o });
+  assert.equal(costMicro("gpt-6.1-sol", oa()), 880_000, "0.40 + 0.40 USD plus the regional uplift");
   for (const bad of [null, "1.5", oa({ output_tokens: -1 }), oa({ total_tokens: 1 }), oa({ costUsd: 0 }), oa({ input_tokens_details: {} }), oa({ output_tokens_details: undefined }), { input_tokens: 1, output_tokens: 1 }]) {
     assert.equal(costMicro("gpt-6.1-sol", bad), null);
   }
@@ -223,23 +223,23 @@ test("F3 git ref store: two writers with byte-identical content still conflict",
 // ---- Budget hardening ---------------------------------------------------------
 
 test("B1 cost is integer micro-USD, each component rounded up, never down", () => {
-  assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 1, output_tokens: 1 }), 2 + 10);
+  assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 1, output_tokens: 1 }), 14, "2 + 10, plus the regional uplift, rounded up");
   assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 0, output_tokens: 0 }), 0);
-  assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1000, cache_creation_input_tokens: 1000 }), 2000 + 4000, "cache at the dearest rate");
+  assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 1000, cache_creation_input_tokens: 1000 }), 6600, "cache at the dearest rate: (2000 + 4000) plus the uplift");
   assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 5, cache_creation: { ephemeral_5m_input_tokens: 1, ephemeral_1h_input_tokens: 1 } }), null, "inconsistent cache detail");
   let sum = 0;
   for (let i = 0; i < 1000; i++) sum += costMicro("gpt-6.1-terra", { input_tokens: 1, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 1 });
-  assert.equal(sum, 1000, "1000 tiny requests cost at least 1000 micro-USD, not 0");
+  assert.equal(sum, 2000, "1000 tiny requests cost at least 1000 micro-USD, not 0 (each rounds up to 2 with the uplift)");
 });
 test("B2 the bound of a request rests on the provider's token count and covers the worst case", () => {
-  const bound = maxRequestMicro("claude-sonnet-5-5", { inputTokens: 100_000, maxOutputTokens: 8000 });
-  assert.equal(bound, 2 * 400_000 + 80_000, "count request and model request at the dearest input rate, full output limit");
-  assert.ok(bound >= costMicro("claude-sonnet-5-5", { input_tokens: 100_000, output_tokens: 8000 }) + countSurchargeMicro("claude-sonnet-5-5", 100_000));
+  const bound = maxRequestMicro("claude-sonnet-5-5", { inputTokens: 40_000, maxOutputTokens: 8000 });
+  assert.equal(bound, 484_000, "(160,000 + 200,000 + 80,000) x 1.1: count at the dearest input rate, model input with a quarter on top, full output limit, uplift");
+  assert.ok(bound >= costMicro("claude-sonnet-5-5", { input_tokens: 50_000, output_tokens: 8000 }) + countSurchargeMicro("claude-sonnet-5-5", 40_000), "covers the allowed input in full");
   for (const bad of [{ inputTokens: -1, maxOutputTokens: 1 }, { inputTokens: 0, maxOutputTokens: 1 }, { inputTokens: 1, maxOutputTokens: 0 }, { inputTokens: 1.5, maxOutputTokens: 1 }, { inputTokens: undefined, maxOutputTokens: 1 }, { inputTokens: 1, maxOutputTokens: 1, requests: 2 }]) {
     assert.equal(maxRequestMicro("claude-sonnet-5-5", bad), null);
   }
   assert.equal(maxRequestMicro("nope", { inputTokens: 1, maxOutputTokens: 1 }), null);
-  assert.equal(countSurchargeMicro("gpt-6.1-sol", 1000), 2500);
+  assert.equal(countSurchargeMicro("gpt-6.1-sol", 1000), 2750);
   assert.equal(countSurchargeMicro("gpt-6.1-sol", NaN), null);
 });
 test("B6 runner minutes are bounded by job count and timeouts", () => {

@@ -193,7 +193,9 @@ export class Ledger {
   }
 
   /** Claims an order. A repeated start never repeats work; parallel work is refused. */
-  openOrder(orderId, key) {
+  /** @param {{maxCycles?: number}} [opts] a rework limit for this order; it can only be lower than the ledger's limit */
+  openOrder(orderId, key, { maxCycles } = {}) {
+    if (maxCycles !== undefined && !(Number.isSafeInteger(maxCycles) && maxCycles >= 0)) throw new RefusedError("rework limit must be a non-negative integer");
     return this.update((s) => {
       const existing = s.orders[orderId];
       const active = (o) => ACTIVE.includes(o.status);
@@ -206,6 +208,9 @@ export class Ledger {
       s.orders[orderId] = {
         key, status: "running", cycles: existing?.cycles ?? 0, attempt: (existing?.attempt ?? 0) + 1,
         headSha: null, history: existing?.history ?? [],
+        // A fresh attempt may lower the limit of the order, never raise it.
+        ...(Math.min(maxCycles ?? Infinity, existing?.maxCycles ?? Infinity, s.limits.maxCycles) < s.limits.maxCycles
+          ? { maxCycles: Math.min(maxCycles ?? Infinity, existing?.maxCycles ?? Infinity) } : {}),
       };
       return { resumed: false, order: s.orders[orderId] };
     });
@@ -248,7 +253,7 @@ export class Ledger {
       const o = s.orders[orderId];
       if (!o) throw new RefusedError("unknown order");
       this.#fenced(o, fence);
-      if (o.cycles >= s.limits.maxCycles) throw new RefusedError("rework limit reached");
+      if (o.cycles >= Math.min(s.limits.maxCycles, o.maxCycles ?? Infinity)) throw new RefusedError("rework limit reached");
       o.cycles += 1;
       return o.cycles;
     });
@@ -279,7 +284,8 @@ export class Ledger {
    * full and locks the budget. A missing or invalid figure books the maximum
    * and locks as well, because the true cost is then unknown.
    */
-  settle(reservationId, actualMicro) {
+  /** @param {{outcome?: string}} [note] how far the request got; recorded with the reservation */
+  settle(reservationId, actualMicro, { outcome } = {}) {
     return this.update((s) => {
       const r = s.reservations[reservationId];
       if (!r || r.state !== "held") throw new RefusedError("no held reservation");
@@ -291,6 +297,7 @@ export class Ledger {
         r.actualMicro = actualMicro; r.state = actualMicro > r.maxMicro ? "settled-overrun" : "settled";
         if (actualMicro > r.maxMicro) reason = `cost ${r.actualMicro} above reserved ${r.maxMicro} for ${reservationId}`;
       }
+      if (outcome) r.outcome = String(outcome).slice(0, 40);
       s.budget.spentMicro = round(s.budget.spentMicro + r.actualMicro);
       this.#lockIfOver(s, reason);
       return { ...r, locked: s.budget.locked };
@@ -298,13 +305,19 @@ export class Ledger {
   }
 
   /** Aborted call: charged in full unless it is proven that no request was sent. */
-  abort(reservationId, { requestSent = true } = {}) {
+  /**
+   * Ends a reservation without a cost figure. `requestSent: false` releases it and is only for
+   * cases where it is proven that no model request left; the default books it in full.
+   * `outcome` records how far the request got (nothing-sent, count-sent, count-possibly-sent, ...).
+   */
+  abort(reservationId, { requestSent = true, outcome } = {}) {
     return this.update((s) => {
       const r = s.reservations[reservationId];
       if (!r || r.state !== "held") return r ?? null;
       s.budget.reservedMicro = round(s.budget.reservedMicro - r.maxMicro);
       if (requestSent) { s.budget.spentMicro = round(s.budget.spentMicro + r.maxMicro); r.actualMicro = r.maxMicro; }
       r.state = requestSent ? "aborted-charged" : "released";
+      if (outcome) r.outcome = String(outcome).slice(0, 40);
       this.#lockIfOver(s);
       return r;
     });

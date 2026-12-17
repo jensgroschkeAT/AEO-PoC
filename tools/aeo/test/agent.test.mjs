@@ -113,9 +113,10 @@ test("A8 incomplete answer: sent, not ok, real usage handed over; no file conten
 test("A9 failed count or exceeded bound: proven no model request, count recorded where known", async () => {
   let w = world(); let f = transport(reply(500, { error: { type: "api_error" } }));
   assert.deepEqual([(await w.go(f)).nosend, f.seen.length], ["count", 1]);
-  w = world(); f = transport(reply(200, { input_tokens: 900_000 }));
+  w = world(); f = transport(reply(200, { input_tokens: 900_000 })); // more tokens than the request has bytes: not a usable count
   const r = await w.go(f);
-  assert.deepEqual([r.sent, r.nosend, r.counted, f.seen.length], ["false", "bound", "900000", 1]);
+  assert.deepEqual([r.sent, r.nosend, f.seen.length], ["false", "count", 1]);
+  assert.ok(Number(r.counted) > 0 && Number(r.counted) < 900_000, "booked by the size of the request, not by the impossible count");
   w = world("develop", 0, { ANTHROPIC_API_KEY: "" }); f = transport();
   assert.deepEqual([(await w.go(f)).nosend, f.seen.length], ["no-key", 0]);
 });
@@ -123,4 +124,55 @@ test("A10 transport failure after the count: treated as sent, nothing proven oth
   const w = world(); const f = transport(A_CNT(), new Error("socket hang up"));
   const r = await w.go(f);
   assert.deepEqual([r.sent, r.ok, r.usage, f.seen.length], ["true", "false", "", 2]);
+});
+
+// ---- AEO-04b: between the token count and the model request ---------------------------------------
+test("A11 a stop that arrives while the tokens are counted prevents the model request", async () => {
+  for (const kind of ["develop", "review"]) {
+    const w = world(kind); let asked = 0;
+    const f = transport(kind === "develop" ? A_CNT() : O_CNT(), reply(200, kind === "develop" ? A_OK : O_OK));
+    const r = await w.go(f, { stopRequested: () => ++asked > 1 }); // clear at the first look, set at the second
+    assert.deepEqual([r.sent, r.ok, r.nosend, asked, f.seen.length], ["false", "false", "stop-after-count", 2, 1], kind);
+    assert.ok(Number(r.counted) > 0, "the count is handed on so that it is booked");
+  }
+  const w = world(); let asked = 0;
+  const f = transport(A_CNT(), reply(200, A_OK));
+  const r = await w.go(f, { stopRequested: () => { if (++asked > 1) throw new Error("remote unreachable"); return false; } });
+  assert.deepEqual([r.nosend, f.seen.length], ["stop-after-count", 1], "a signal that cannot be checked counts as set");
+});
+test("A12 a reservation or fence lost while the tokens are counted prevents the model request", async () => {
+  const cases = {
+    "reservation released": (w) => w.ledger.abort(w.rid, { requestSent: false }),
+    "reservation charged by a recovery": (w) => w.ledger.abort(w.rid),
+    "order taken over by a newer attempt": (w) => w.ledger.update((s) => { s.orders[ORDER.id].attempt += 1; }),
+    "order no longer in the expected state": (w) => w.ledger.update((s) => { s.orders[ORDER.id].status = "aeo:stopped"; }),
+    "order moved to another commit": (w) => w.ledger.update((s) => { s.orders[ORDER.id].headSha = "e".repeat(40); }),
+    "budget locked": (w) => w.ledger.update((s) => { s.budget.locked = true; s.budget.lockReason = "test"; }),
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const w = world(); let reads = 0;
+    const f = transport(A_CNT(), reply(200, A_OK));
+    const r = await w.go(f, { readLedger: () => { if (++reads === 2) change(w); return w.ledger.snapshot(); } });
+    assert.deepEqual([r.sent, r.nosend, reads, f.seen.length], ["false", "ledger-after-count", 2, 1], name);
+  }
+  const w = world(); let reads = 0;
+  const f = transport(A_CNT(), reply(200, A_OK));
+  const r = await w.go(f, { readLedger: () => { if (++reads === 2) throw new Error("fetch failed"); return w.ledger.snapshot(); } });
+  assert.deepEqual([r.nosend, f.seen.length], ["ledger-after-count", 1], "a ledger that cannot be read counts as lost");
+});
+test("A13 nothing changes in between: both looks happen, then exactly one model request", async () => {
+  const w = world(); let reads = 0, asked = 0;
+  const f = transport(A_CNT(), reply(200, A_OK));
+  const r = await w.go(f, { readLedger: () => { reads++; return w.ledger.snapshot(); }, stopRequested: () => { asked++; return false; } });
+  assert.deepEqual([r.sent, r.ok, reads, asked, f.seen.length], ["true", "true", 2, 2, 2]);
+});
+test("A14 a broken contract is sent, not ok, and hands on usage that cannot be priced", async () => {
+  const w = world("review");
+  const r = await w.go(transport(O_CNT(), reply(200, { ...O_OK, service_tier: "priority" })));
+  assert.deepEqual([r.sent, r.ok, Object.keys(dec(r.usage))], ["true", "false", ["untrusted"]]);
+  const big = world("develop", 0, {}); // input far above the byte ceiling: nothing leaves, not even the count
+  writeFileSync(join(big.tree, "docs/aeo/poc/GLOSSARY.md"), "x".repeat(10));
+  const f = transport();
+  const huge = await runAgent({ kind: "develop", env: big.env, root: ROOT, work: big.work, order: { ...ORDER, body: "b".repeat(300_000) }, policy: POLICY, fetchImpl: f, readLedger: () => big.ledger.snapshot(), stopRequested: () => false });
+  assert.deepEqual([huge.sent, huge.nosend, huge.counted, f.seen.length], ["false", "input-limit", "", 0]);
 });
