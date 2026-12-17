@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -21,8 +21,23 @@
       "cycles": 0,
       "attempt": 1,
       "headSha": null,
-      "history": [],
-      "maxCycles": 1
+      "history": [
+        "running"
+      ],
+      "maxCycles": 1,
+      "cumulative": [],
+      "findings": [],
+      "run": {
+        "approval": {
+          "by": "jensgroschkeAT",
+          "orderDigest": "e0cbffb818744c4389a106a584d3fb3c7ee4a906f26a0d0d7ef4b809d7445d9c",
+          "revision": "48cff76e67e523a882b439237ff1392aa527fb64"
+        },
+        "codeSha": "48cff76e67e523a882b439237ff1392aa527fb64",
+        "policy": "docs-poc",
+        "mode": "real",
+        "runId": "50026243855"
+      }
     }
   },
   "reservations": {},
