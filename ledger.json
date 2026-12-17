@@ -1,5 +1,5 @@
 {
-  "version": 17,
+  "version": 18,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -17,19 +17,25 @@
   "orders": {
     "poc-glossary": {
       "key": "0e839dccd2df5962",
-      "status": "running",
+      "status": "aeo:in-review",
       "cycles": 0,
       "attempt": 3,
-      "headSha": null,
+      "headSha": "4187d1f5fae9f10a6556e58e4da673546952260b",
       "history": [
         "running",
         "aeo:failed",
         "running",
         "aeo:failed",
-        "running"
+        "running",
+        "aeo:in-review"
       ],
       "maxCycles": 1,
-      "cumulative": [],
+      "cumulative": [
+        {
+          "status": "A",
+          "path": "docs/aeo/poc/GLOSSARY.md"
+        }
+      ],
       "findings": [],
       "run": {
         "approval": {
@@ -41,7 +47,9 @@
         "policy": "docs-poc",
         "mode": "real",
         "runId": "50111852126"
-      }
+      },
+      "branch": "aeo/0e839dccd2df5962",
+      "acceptance": []
     }
   },
   "reservations": {
