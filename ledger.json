@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -11,8 +11,8 @@
   "budget": {
     "spentMicro": 12466,
     "reservedMicro": 0,
-    "locked": true,
-    "lockReason": "invalid cost reported for 83773e68ac03da9e:a1:develop:0"
+    "locked": false,
+    "lockReason": null
   },
   "orders": {
     "poc-glossary": {
@@ -61,6 +61,11 @@
     {
       "micro": 0,
       "reason": "bootstrap by jensgroschkeAT"
+    },
+    {
+      "micro": 0,
+      "reason": "unlock by jensgroschkeAT: AEO-05c independently verified. Provider cost reconciled and ledger correction confirmed. No outstanding reservations.",
+      "lifted": "invalid cost reported for 83773e68ac03da9e:a1:develop:0"
     }
   ],
   "corrections": [
