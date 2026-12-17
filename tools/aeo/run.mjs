@@ -1,6 +1,6 @@
 // AEO orchestrator steps. Each step runs in its own job on a fresh runner.
 // Trusted steps (authorize, gate, publish, verdict, finalize, bootstrap,
-// recover) write the central ledger. Agent steps (develop, review) read it,
+// recover, correct, unlock) write the central ledger. Agent steps (develop, review) read it,
 // never write it, and hand over one plain file plus job outputs.
 //
 // usage: node tools/aeo/run.mjs <step> [develop|review]
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Ledger, GitRefStore, emptyState, RefusedError } from "./ledger.mjs";
 import { validatePatch, sha256 } from "./validate-patch.mjs";
 import { orderDigest, orderKey, parseVerdict, automergeDecision, TRIGGER } from "./orchestrator.mjs";
-import { costMicro, countSurchargeMicro, runnerBoundMicro } from "./pricing.mjs";
+import { costMicro, costProblem, countSurchargeMicro, runnerBoundMicro } from "./pricing.mjs";
 import { readUntrustedFile } from "./intake.mjs";
 import { runAgent, MODEL, MAX_MICRO, NOTHING_SENT, COUNT_SENT, STOPPED } from "./agent.mjs";
 import * as publisher from "./publisher.mjs";
@@ -196,6 +196,8 @@ function settle(c, kind) {
   const sum = cost === null || countPart === null ? null : cost + countPart;
   const settled = c.ledger.settle(rid, Number.isSafeInteger(sum) ? sum : null, { outcome: "model-request-sent" });
   say(`${kind} settled: ${settled.actualMicro} micro-USD (${settled.state})`);
+  // Why a usage was not priced is said here, so that the cause is visible without decoding anything.
+  if (sum === null) say(`${kind} usage not priced: ${usage === null ? "usage not readable" : costProblem(MODEL[kind], usage) ?? "token count not usable"}`);
   if (settled.locked) c.fail(`budget locked after ${kind}`);
   if (env.AEO_OK !== "true") c.fail(`${kind}: ${env.AEO_ERROR ?? "no usable answer"}`);
 }
@@ -239,6 +241,66 @@ const steps = {
     if (!entry.run?.runId || entry.run.runId !== env.AEO_OLD_RUN_ID || env.AEO_OLD_RUN_STATUS !== "completed") exit(1, "the old run is not proven to have ended");
     const r = ledger.recoverOrder(env.AEO_ORDER, `recovered by ${env.GITHUB_TRIGGERING_ACTOR ?? env.GITHUB_ACTOR}`);
     say(`recovered: ${r.charged} held reservation(s) charged in full; the old run is fenced`);
+  },
+
+  /**
+   * Authorised correction of one booking that was made at the maximum because the usage could not be
+   * priced at the time. Ledger only; no model is called and nothing is unlocked.
+   * The usage is the one the ended run reported (its `AEO_USAGE` job output); it is priced with the
+   * code of this commit. Without `confirm` nothing is written: the step prints the amount it would
+   * book. With `confirm` equal to that amount, it appends the correction.
+   */
+  correct() {
+    preflight();
+    if (env.GITHUB_EVENT_NAME !== TRIGGER) exit(1, "a correction needs an explicit dispatch");
+    if (MODE !== "real") exit(1, "a correction is for the real ledger only");
+    const rid = env.AEO_RID ?? "";
+    const ledger = new Ledger(store());
+    const s = ledger.snapshot();
+    const r = s.reservations[rid];
+    if (!r) exit(1, "unknown reservation");
+    if (!r.meta?.runId || r.meta.runId !== env.AEO_OLD_RUN_ID || env.AEO_OLD_RUN_STATUS !== "completed") exit(1, "the run of this reservation is not proven to have ended");
+    if (r.orderId !== env.AEO_ORDER || !MODEL[r.meta?.kind]) exit(1, "reservation does not belong to this order");
+    const model = MODEL[r.meta.kind];
+    const raw = String(env.AEO_USAGE ?? "");
+    const usage = /^[A-Za-z0-9+/=]{1,4000}$/.test(raw) ? unb64(raw) : null;
+    const counted = /^[0-9]{1,9}$/.test(env.AEO_COUNTED ?? "") ? Number(env.AEO_COUNTED) : null;
+    if (usage === null || counted === null) exit(1, "the usage and the count of the ended run are needed, as that run reported them");
+    if (env.AEO_USAGE_IN_OLD_RUN !== "true") exit(1, "the log of the ended run does not show this usage and this count for this reservation");
+    const cost = costMicro(model, usage), surcharge = countSurchargeMicro(model, counted);
+    if (cost === null || surcharge === null) exit(1, `this usage is not priced: ${costProblem(model, usage) ?? "count not usable"}`);
+    const corrected = cost + surcharge;
+    say(`reservation ${rid}: booked ${r.actualMicro} micro-USD (${r.state}); priced now: ${cost} model request + ${surcharge} token count = ${corrected} micro-USD`);
+    if ((env.AEO_CONFIRM ?? "") === "") return say(`nothing written. To book the correction, start again with confirm=${corrected}`);
+    if (env.AEO_CONFIRM !== String(corrected)) exit(1, "confirm does not match the amount priced from this usage");
+    const by = env.GITHUB_TRIGGERING_ACTOR ?? env.GITHUB_ACTOR;
+    let res;
+    try { res = ledger.correctUnknownCost(rid, corrected, { by, evidence: `log of run ${r.meta.runId}; usage sha256 ${sha256(raw)}; count ${counted}; priced by ${String(env.GITHUB_SHA).slice(0, 12)}` }); }
+    catch (e) { if (e instanceof RefusedError) exit(1, `refused: ${e.message}`); throw e; }
+    say(`corrected: ${res.deltaMicro} micro-USD; spent is now ${res.spentMicro} micro-USD; budget locked: ${res.locked}`);
+  },
+
+  /**
+   * Authorised lifting of a budget lock. Ledger only; no model is called. Without `confirm` nothing
+   * is written: the step prints the state. With `confirm` equal to the spent amount shown and a
+   * note that says why, it appends the unlock.
+   */
+  unlock() {
+    preflight();
+    if (env.GITHUB_EVENT_NAME !== TRIGGER) exit(1, "unlocking needs an explicit dispatch");
+    if (MODE !== "real") exit(1, "unlocking is for the real ledger only");
+    const ledger = new Ledger(store());
+    const s = ledger.snapshot();
+    if (!s.budget.locked) exit(1, "the budget is not locked");
+    const open = Object.entries(s.reservations).filter(([id, r]) => r.state === "settled-unknown-cost" && !(s.corrections ?? []).some((c) => c.reservationId === id)).map(([id]) => id);
+    say(`locked: ${s.budget.lockReason}; spent ${s.budget.spentMicro} micro-USD, reserved ${s.budget.reservedMicro}; bookings at the maximum without a correction: ${open.length ? open.join(", ") : "none"}`);
+    if ((env.AEO_CONFIRM ?? "") === "") return say(`nothing written. To unlock, start again with confirm=${s.budget.spentMicro} and a note`);
+    if (env.AEO_CONFIRM !== String(s.budget.spentMicro)) exit(1, "confirm does not match the spent amount");
+    const note = String(env.AEO_NOTE ?? "").trim();
+    if (note.length < 20) exit(1, "a note of at least 20 characters is needed: what was checked, and against what");
+    try { ledger.unlockBudget(env.GITHUB_TRIGGERING_ACTOR ?? env.GITHUB_ACTOR, note); }
+    catch (e) { if (e instanceof RefusedError) exit(1, `refused: ${e.message}`); throw e; }
+    say("unlocked; the lock, its reason and this act stay in the ledger");
   },
 
   authorize() {
@@ -393,6 +455,7 @@ const steps = {
     const text = [`### AEO run (${MODE})`, "", "| | |", "|---|---|", `| Order | \`${env.AEO_ORDER}\` |`, `| Final state | \`${o.status ?? "unknown"}\`${o.reason ? ` – ${o.reason}` : ""} |`,
       `| Cycles | ${o.cycles ?? 0} |`, `| Reviewed commit | \`${o.reviewedSha ?? o.headSha ?? "-"}\` on \`${o.branch ?? "-"}\` |`,
       `| Spent / reserved / locked | ${usd(s.budget.spentMicro)} / ${usd(s.budget.reservedMicro)} USD / ${s.budget.locked} |`,
+      ...((s.corrections ?? []).length ? [`| Corrections | ${s.corrections.length} (${usd(s.corrections.reduce((a, c) => a + c.deltaMicro, 0))} USD) |`] : []),
       `| Warning threshold | ${s.budget.spentMicro + s.budget.reservedMicro >= s.limits.warnMicro ? "**reached**" : "not reached"} |`,
       `| Ledger version | ${s.version} |`, ""].join("\n");
     console.log(text);

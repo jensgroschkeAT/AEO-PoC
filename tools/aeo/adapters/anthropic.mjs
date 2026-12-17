@@ -4,8 +4,12 @@
 // Contract as documented on 2026-12-17 (sources: PRICE_SOURCES in pricing.mjs):
 //   count    POST /v1/messages/count_tokens -> { input_tokens }; documented as free and as an estimate
 //   request  service_tier "standard_only" (never priority capacity); no inference_geo (default: global)
+//   request  no `thinking` and no `speed` parameter. The model may still think (adaptive thinking is
+//            its default); thinking tokens count toward max_tokens and are billed as output tokens
 //   answer   model is the requested id (the docs list no dated snapshot; one would be accepted),
-//            usage.service_tier, when present, must be "standard"
+//            usage.service_tier, when present, must be "standard"; usage.speed, when present, must
+//            be "standard" ("fast" is billed at a multiple); usage.output_tokens_details.thinking_tokens
+//            is a breakdown of output_tokens and is never added to them (see pricing.mjs)
 
 import { requestJson, AdapterError } from "./http.mjs";
 import { checkCount, checkSize, countFailed, distrusted, lastLook, refuse, sameModel, usageProblem } from "./contract.mjs";
@@ -49,6 +53,7 @@ export async function callAnthropic({ apiKey, model, system, user, maxOutputToke
   if (!sameModel(json.model, model, SNAPSHOT)) throw broken("answered by a different model");
   if (usage?.service_tier != null && usage.service_tier !== "standard") throw broken("served by an unexpected service tier");
   if (usage?.inference_geo != null && !["global", "not_available"].includes(usage.inference_geo)) throw broken("served in an unexpected region");
+  if (usage?.speed != null && usage.speed !== "standard") throw broken("served at an unexpected speed");
   if (json.content.some((b) => b?.type !== "text" && b?.type !== "thinking" && b?.type !== "redacted_thinking")) throw broken("unexpected content block");
   const over = usageProblem(model, usage, counted, maxOutputTokens);
   if (over) throw broken(over);

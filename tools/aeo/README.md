@@ -1,6 +1,6 @@
 # tools/aeo – orchestrator core for AEO (dry-run)
 
-Status: AEO-02c. Real adapters exist but have never been called. A run needs an explicit dispatch, the kill switch on and, for real calls, mode `real`.
+Status: AEO-05b. The development adapter has been called once; the review adapter never. A run needs an explicit dispatch, the kill switch on and, for real calls, mode `real`.
 See the repository README and RUNBOOK.
 
 | File | Role | Trust |

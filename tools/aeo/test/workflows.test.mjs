@@ -56,7 +56,7 @@ test("W7 nothing labels, comments or merges", () => {
   for (const text of [orch, mock]) assert.equal(/gh pr |gh issue |pulls\/|\/merge|add-label|labels:/.test(text), false);
 });
 test("W8 the job count matches the runner bound booked per run", () => {
-  const perRun = Object.keys(jobs(orch)).filter((id) => !["bootstrap", "preflight", "recover"].includes(id)).length;
+  const perRun = Object.keys(jobs(orch)).filter((id) => !["bootstrap", "preflight", "recover", "correct", "unlock"].includes(id)).length;
   assert.equal(perRun, 22);
   assert.match(readFileSync(fileURLToPath(new URL("../run.mjs", import.meta.url)), "utf8"), /JOBS_PER_RUN = 22, JOB_TIMEOUT_MIN = 10/);
 });
@@ -77,4 +77,21 @@ test("W10 a dispatched mock run checks that its throw-away branches are really g
   const fin = jobs(orch).finalize;
   assert.match(fin, /The throw-away branches must be gone\n\s+if: always\(\) && inputs\.mode == 'mock'/);
   assert.match(fin, /ls-remote "\$AEO_STATE_REMOTE" "refs\/heads\/\$AEO_LEDGER_BRANCH" "refs\/heads\/aeo\/\$AEO_KEY"\)"\n\s+if \[ -n "\$left" \]; then .*exit 1; fi/);
+});
+
+test("W11 correcting a booking and lifting a lock are separate dispatched actions behind the protected environment, without a model key", () => {
+  const j = jobs(orch);
+  for (const id of ["correct", "unlock"]) {
+    assert.match(j[id], new RegExp(`if: inputs\\.action == '${id}'\\n`), id);
+    assert.match(j[id], /environment: aeo-live\n/, id);
+    assert.match(j[id], /AEO_MODE: real\n/, id);
+    assert.equal(/secrets\.|API_KEY/.test(j[id]), false, id);
+    assert.match(j[id], new RegExp(`run: node tools/aeo/run\\.mjs ${id}\\n?$`), id);
+    assert.equal(/needs:/.test(j[id]), false, `${id} is never a step of a run`);
+  }
+  // The correction proves from the old run's own log that the usage is the reported one, before anything is priced.
+  assert.match(j.correct, /AEO_USAGE_IN_OLD_RUN=\$found/);
+  assert.ok(j.correct.indexOf("AEO_USAGE_IN_OLD_RUN") < j.correct.indexOf("run.mjs correct"));
+  assert.equal(/run\.mjs unlock/.test(j.correct) || /run\.mjs correct/.test(j.unlock), false, "one job never does both");
+  assert.match(orch, /options: \[run, bootstrap, preflight, recover, correct, unlock\]/);
 });

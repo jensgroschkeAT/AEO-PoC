@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "run = execute an order · bootstrap = create the ledger once · preflight = check model availability · recover = settle an ended run"
+        description: "run = execute an order · bootstrap = create the ledger once · preflight = check model availability · recover = settle an ended run · correct = re-price one booking of an ended run · unlock = lift a budget lock"
         type: choice
-        options: [run, bootstrap, preflight, recover]
+        options: [run, bootstrap, preflight, recover, correct, unlock]
         default: run
       order:
         description: "Order id (file tools/aeo/orders/<id>.json)"
@@ -24,7 +24,27 @@ on:
         options: [mock, real]
         default: mock
       old_run_id:
-        description: "Only for recover: id of the run that ended"
+        description: "Only for recover and correct: id of the run that ended"
+        type: string
+        default: ""
+      reservation:
+        description: "Only for correct: id of the reservation, as the ledger names it"
+        type: string
+        default: ""
+      usage:
+        description: "Only for correct: the usage the ended run reported (its AEO_USAGE value, base64)"
+        type: string
+        default: ""
+      counted:
+        description: "Only for correct: the token count the ended run reported (its AEO_COUNTED value)"
+        type: string
+        default: ""
+      confirm:
+        description: "Only for correct and unlock: empty = show only, write nothing · the amount shown = write"
+        type: string
+        default: ""
+      note:
+        description: "Only for unlock: what was checked, and against what"
         type: string
         default: ""
 
@@ -1424,3 +1444,105 @@ jobs:
           case "$AEO_OLD_RUN_ID" in ''|*[!0-9]*) echo "old_run_id must be a number"; exit 1;; esac
           echo "AEO_OLD_RUN_STATUS=$(gh api "repos/${{ github.repository }}/actions/runs/$AEO_OLD_RUN_ID" --jq .status)" >> "$GITHUB_ENV"
       - run: node tools/aeo/run.mjs recover
+
+  correct:
+    name: "correct (re-price one booking made at the maximum; no model call, no unlock)"
+    if: inputs.action == 'correct'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: aeo-live
+    permissions:
+      contents: write
+      actions: read
+    env:
+      AEO_ORDER: ${{ inputs.order }}
+      AEO_SCENARIO: rework
+      # Read when this job starts, not copied from an earlier job.
+      AEO_ENABLED: ${{ vars.AEO_ENABLED }}
+      AEO_ALLOWED_STARTERS: ${{ vars.AEO_ALLOWED_STARTERS }}
+      AEO_RUNNER_BILLED: ${{ vars.AEO_RUNNER_BILLED }}
+      AEO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      AEO_APPROVED_SHA: ${{ vars.AEO_APPROVED_SHA }}
+      AEO_MODE: real
+      AEO_LEDGER_BRANCH: aeo-ledger
+      AEO_LEDGER_GENESIS: ${{ vars.AEO_LEDGER_GENESIS }}
+      AEO_OLD_RUN_ID: ${{ inputs.old_run_id }}
+      AEO_RID: ${{ inputs.reservation }}
+      AEO_USAGE: ${{ inputs.usage }}
+      AEO_COUNTED: ${{ inputs.counted }}
+      AEO_CONFIRM: ${{ inputs.confirm }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: State access for this job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ledger" && git -C "$RUNNER_TEMP/ledger" init -q --bare
+          git -C "$RUNNER_TEMP/ledger" config http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "AEO_LEDGER_DIR=$RUNNER_TEMP/ledger" >> "$GITHUB_ENV"
+          echo "AEO_STATE_REMOTE=https://github.com/${{ github.repository }}.git" >> "$GITHUB_ENV"
+      - name: The old run must have ended
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$AEO_OLD_RUN_ID" in ''|*[!0-9]*) echo "old_run_id must be a number"; exit 1;; esac
+          echo "AEO_OLD_RUN_STATUS=$(gh api "repos/${{ github.repository }}/actions/runs/$AEO_OLD_RUN_ID" --jq .status)" >> "$GITHUB_ENV"
+      - name: The usage must be the one the old run reported for this reservation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$AEO_USAGE" in ''|*[!A-Za-z0-9+/=]*) echo "usage must be the base64 value of the old run"; exit 1;; esac
+          case "$AEO_COUNTED" in ''|*[!0-9]*) echo "counted must be a number"; exit 1;; esac
+          found=false
+          for job in $(gh api "repos/${{ github.repository }}/actions/runs/$AEO_OLD_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion != "skipped") | .id'); do
+            gh api "repos/${{ github.repository }}/actions/jobs/$job/logs" > "$RUNNER_TEMP/old-job.log" 2>/dev/null || continue
+            one() { sed -n "s/^.* $1: \\([A-Za-z0-9+\/=:-]*\\)[[:space:]]*$/\\1/p" "$RUNNER_TEMP/old-job.log" | sort -u; }
+            if [ "$(one AEO_RID)" = "$AEO_RID" ] && [ "$(one AEO_USAGE)" = "$AEO_USAGE" ] && [ "$(one AEO_COUNTED)" = "$AEO_COUNTED" ]; then found=true; fi
+          done
+          rm -f "$RUNNER_TEMP/old-job.log"
+          echo "AEO_USAGE_IN_OLD_RUN=$found" >> "$GITHUB_ENV"
+      - run: node tools/aeo/run.mjs correct
+
+  unlock:
+    name: "unlock (lift a budget lock; no model call)"
+    if: inputs.action == 'unlock'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: aeo-live
+    permissions:
+      contents: write
+    env:
+      AEO_ORDER: ${{ inputs.order }}
+      AEO_SCENARIO: rework
+      # Read when this job starts, not copied from an earlier job.
+      AEO_ENABLED: ${{ vars.AEO_ENABLED }}
+      AEO_ALLOWED_STARTERS: ${{ vars.AEO_ALLOWED_STARTERS }}
+      AEO_RUNNER_BILLED: ${{ vars.AEO_RUNNER_BILLED }}
+      AEO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      AEO_APPROVED_SHA: ${{ vars.AEO_APPROVED_SHA }}
+      AEO_MODE: real
+      AEO_LEDGER_BRANCH: aeo-ledger
+      AEO_LEDGER_GENESIS: ${{ vars.AEO_LEDGER_GENESIS }}
+      AEO_CONFIRM: ${{ inputs.confirm }}
+      AEO_NOTE: ${{ inputs.note }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: State access for this job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ledger" && git -C "$RUNNER_TEMP/ledger" init -q --bare
+          git -C "$RUNNER_TEMP/ledger" config http.https://github.com/.extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "AEO_LEDGER_DIR=$RUNNER_TEMP/ledger" >> "$GITHUB_ENV"
+          echo "AEO_STATE_REMOTE=https://github.com/${{ github.repository }}.git" >> "$GITHUB_ENV"
+      - run: node tools/aeo/run.mjs unlock

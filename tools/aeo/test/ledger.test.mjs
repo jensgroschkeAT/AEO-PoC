@@ -300,3 +300,39 @@ test("B5 fencing: after recovery the old runner can no longer write", () => {
   assert.throws(() => l.settle("r1", 1), RefusedError, "its reservation was already charged in full");
   assert.equal(l.snapshot().budget.spentMicro, 4_000_000);
 });
+
+// ---- Correction of a booking made at the maximum ---------------------------------
+test("C1 only a model request booked at its maximum for an unknown cost can be corrected, once, downwards", () => {
+  const l = new Ledger(new MemoryStore(emptyState()));
+  const fence = l.openOrder("a", "k").order.attempt;
+  for (const id of ["known", "overrun", "aborted", "held", "unknown", "unknown-count"]) l.reserve(id, "a", 1_000_000, fence);
+  l.settle("known", 5000, { outcome: "model-request-sent" });
+  l.settle("overrun", 1_000_001, { outcome: "model-request-sent" });
+  l.abort("aborted", { outcome: "model-request-possibly-sent" });
+  l.settle("unknown", null, { outcome: "model-request-sent" });
+  l.settle("unknown-count", null);
+  for (const id of ["known", "overrun", "aborted", "held", "unknown-count"]) assert.throws(() => l.correctUnknownCost(id, 100, { by: "po", evidence: "e" }), /only a model request booked at its maximum/, id);
+  const before = l.snapshot();
+  const r = l.correctUnknownCost("unknown", 7000, { by: "po", evidence: "log of run 1" });
+  assert.deepEqual(r, { bookedMicro: 1_000_000, correctedMicro: 7000, deltaMicro: -993_000, spentMicro: before.budget.spentMicro - 993_000, locked: true });
+  const after = l.snapshot();
+  assert.deepEqual(after.reservations, before.reservations);
+  assert.deepEqual(after.corrections, [{ reservationId: "unknown", bookedMicro: 1_000_000, correctedMicro: 7000, deltaMicro: -993_000, by: "po", evidence: "log of run 1", version: after.version }]);
+  assert.equal(Ledger.effectiveMicro(after, "unknown"), 7000);
+  assert.equal(Ledger.effectiveMicro(after, "known"), 5000);
+  assert.equal(Ledger.effectiveMicro(after, "held"), null);
+  assert.throws(() => l.correctUnknownCost("unknown", 7000, { by: "po", evidence: "e" }), /already corrected/);
+  // The sum of all bookings and corrections is the spent amount: nothing is lost and nothing counted twice.
+  const sum = Object.keys(after.reservations).reduce((a, id) => a + (Ledger.effectiveMicro(after, id) ?? 0), 0) + after.charges.reduce((a, c) => a + c.micro, 0);
+  assert.equal(sum, after.budget.spentMicro);
+  assert.equal(after.budget.reservedMicro, 1_000_000, "the held reservation is untouched");
+});
+test("C2 unlocking is refused when nothing is locked and records which lock it lifted", () => {
+  const l = new Ledger(new MemoryStore(emptyState()));
+  assert.throws(() => l.unlockBudget("po", "nothing to do"), /not locked/);
+  const fence = l.openOrder("a", "k").order.attempt;
+  l.reserve("r", "a", 1_000_000, fence); l.settle("r", null, { outcome: "model-request-sent" });
+  l.unlockBudget("po", "checked against the invoice");
+  assert.deepEqual(l.snapshot().charges.at(-1), { micro: 0, reason: "unlock by po: checked against the invoice", lifted: "invalid cost reported for r" });
+  assert.equal(l.snapshot().budget.locked, false);
+});
