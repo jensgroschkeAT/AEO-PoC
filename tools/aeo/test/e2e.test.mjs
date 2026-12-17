@@ -585,3 +585,41 @@ test("E36 fetching the logs of an old run: same gates as every maintenance step;
   assert.match(c.text, /no evidence: the logs of the ended run were not fetched \(step old-run-logs did not run or failed\)/);
   assert.deepEqual(w.peek(), before, "the ledger is untouched");
 });
+
+test("E37 a developer answer without the final line feed runs through: stored normalised, digest of the stored file, published, reviewed, approved - at the same cost", () => {
+  const plain = world(); const p = drive(plain);
+  const w = world({ AEO_SCENARIO: "no-final-lf" });
+  let stored, digest, devLog;
+  const r = drive(w, { afterDevelop: (_, inDir, __, d) => { stored = readFileSync(join(inDir, "change.patch")); digest = d.out.digest; devLog = d.text; assert.equal("normalized" in d.out, false, "not a job output"); } });
+  assert.deepEqual([r.next, r.state], ["APPROVED", "aeo:approved"], w.log.join("\n"));
+  assert.equal(stored.at(-1), 0x0a);
+  assert.notEqual(stored.at(-2), 0x0a, "exactly one line feed was added");
+  assert.equal(createHash("sha256").update(stored).digest("hex"), digest, "artefact and digest are the same bytes");
+  assert.match(devLog, /develop: the answer was normalised before it was stored: final line feed added/);
+  // The review saw the published commit; the result is the same file as in the plain run.
+  const o = order(w), ref = order(plain);
+  assert.deepEqual([o.cumulative, o.reviewedSha], [[{ status: "A", path: TARGET }], o.headSha]);
+  assert.equal(w.show(o.branch, TARGET), plain.show(ref.branch, TARGET));
+  // Budget and bookings are those of the plain run: nothing was sent twice, nothing is free.
+  assert.deepEqual(money(w), money(plain));
+  assert.deepEqual(money(w), [2_596_000, 0, false, 2]);
+  assert.equal(p.next, "APPROVED");
+});
+
+test("E38 the publisher repairs nothing: an artefact without the final line feed is refused by the validator, by name, and the model call stays charged", () => {
+  const w = world();
+  let raw;
+  const r = drive(w, {
+    afterDevelop: (_, inDir) => { const f = join(inDir, "change.patch"); raw = readFileSync(f, "utf8").replace(/\n$/, ""); writeFileSync(f, raw); },
+    publishEnv: () => ({ AEO_DIGEST: createHash("sha256").update(raw).digest("hex") }),
+  });
+  assert.equal(r.next, "FAILED", w.log.join("\n"));
+  assert.match(order(w).reason, /patch rejected: line \d+: the last line does not end with a line feed/);
+  assert.equal(/corrupt patch/.test(order(w).reason), false, "git was not asked");
+  const [spent, reserved, locked] = money(w);
+  assert.deepEqual([spent > 0, reserved, locked], [true, 0, false]);
+  // Without the matching digest it is the digest check that stops it, as before.
+  const w2 = world();
+  assert.equal(drive(w2, { afterDevelop: (_, inDir) => { const f = join(inDir, "change.patch"); writeFileSync(f, readFileSync(f, "utf8").replace(/\n$/, "")); } }).next, "FAILED");
+  assert.match(order(w2).reason, /digest mismatch/);
+});

@@ -139,7 +139,10 @@ async function mockModel({ kind, cycle, headSha }) {
     let text = wholeFile(TARGET, before, after);
     if (SCENARIO === "bad-path") text = wholeFile(".github/workflows/x.yml", null, ["on: push"]);
     if (SCENARIO === "extra-file") text += wholeFile("docs/aeo/poc/NOTE-1.md", null, ["# Note"]);
-    return { text, usage: { input_tokens: 500000, output_tokens: SCENARIO === "overrun" ? 600000 : 56000 }, digest: SCENARIO === "tamper" ? sha256("other") : sha256(text) };
+    // The first real run's developer answer: a correct patch whose last line has no line feed.
+    if (SCENARIO === "no-final-lf") text = text.replace(/\n$/, "");
+    // No digest from the mock (except to simulate tampering): the agent step computes it over what it stores.
+    return { text, usage: { input_tokens: 500000, output_tokens: SCENARIO === "overrun" ? 600000 : 56000 }, ...(SCENARIO === "tamper" ? { digest: sha256("other") } : {}) };
   }
   const v = SCENARIO === "reject" ? "REJECT" : SCENARIO === "rework-limit" ? "REWORK" : SCENARIO === "rework" && cycle === 0 ? "REWORK" : "APPROVE";
   const text = SCENARIO === "bad-verdict" ? "LGTM, please merge to main" : JSON.stringify({ verdict: v, reviewedSha: headSha, findings: v === "REWORK" ? ["a term is missing"] : [] });
@@ -384,7 +387,9 @@ const steps = {
       kind, env, root: ROOT, work: WORK, order, policy, mock: mockModel, stopRequested,
       readLedger: () => new Ledger(store()).snapshot(),
     });
-    for (const [k, v] of Object.entries(res)) out(k, v);
+    const { normalized, ...outputs } = res;
+    for (const [k, v] of Object.entries(outputs)) out(k, v);
+    if (normalized) say(`${kind}: the answer was normalised before it was stored: ${normalized}`);
     say(res.sent === "true" ? `${kind}: request made, answer ${res.ok === "true" ? "stored" : "not usable"}` : `${kind}: no request (${res.nosend}): ${res.error}`);
   },
 
