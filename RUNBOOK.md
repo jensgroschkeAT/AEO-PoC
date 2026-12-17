@@ -92,7 +92,7 @@ ever removed. A correction is one more entry; the earlier versions stay in the b
 | 3 | Decide which case it is (table below). | - |
 | 4 | If the code was wrong: fix it by pull request, have the exact commit reviewed, set `AEO_APPROVED_SHA` to it. | repository |
 | 5 | Open the provider's usage and cost page for the day of the run and note what it shows for the request. | - |
-| 6 | `action=correct`, `order`, `old_run_id`, `reservation`, `usage`, `counted`, `confirm` empty. The job checks in the old run's own log that this usage and count belong to this reservation, prices them with the released code and prints the amount. | nothing |
+| 6 | `action=correct`, `order`, `old_run_id`, `reservation`, `usage`, `counted`, `confirm` empty. The job fetches the job logs of the old run (step `old-run-logs`), checks in them that this usage and count belong to this reservation, prices them with the released code and prints the amount. | nothing |
 | 7 | Compare the printed amount with step 5. It must not be below what the provider shows. | - |
 | 8 | The same dispatch with `confirm` set to the printed amount. | one ledger version: an entry in `corrections`, `spentMicro` reduced by the difference |
 | 9 | `action=unlock`, `confirm` empty: prints the lock, the spend and every booking at the maximum that has no correction. | nothing |
@@ -112,3 +112,25 @@ not correct.
 
 A correction is possible once per reservation, only downwards, only for a model request whose usage
 the provider reported, and only with the usage that the ended run itself logged.
+
+How the old run's log is read. The step `old-run-logs` asks the GitHub API for the run, its jobs and
+each job's log, with the job's own read token (`actions: read`); the token is sent to the API only,
+never to the storage address the API redirects to. Every log is written unchanged to the job's
+temporary directory with its size and SHA-256. The log is data: it is never printed to a terminal,
+never passed through a command-line tool or a text filter, never executed. Only the lines in which
+the runner lists a step's environment (`<timestamp>   AEO_RID: ...`, `AEO_USAGE`, `AEO_COUNTED`)
+are read, each value must have its expected shape, and a line containing a control character is
+ignored. All three must stand in the log of one job, each with a single value. The correction
+checks the files against their SHA-256 again before reading them and records the job id and the
+log's SHA-256 in the ledger entry.
+
+| Message | Meaning | What to do |
+|---|---|---|
+| `could not fetch the logs of run N: run: HTTP 404 ...` | wrong `old_run_id`, or the run is not visible to this repository's token | check the run id |
+| `... HTTP 401` / `HTTP 403 ...` | the token was not accepted or lacks `actions: read` | check the job's permissions in the workflow; do not replace the token by a personal one |
+| `... log of job J: HTTP 410 ...` | GitHub has deleted the logs (retention) | no correction is possible from the log; the full booking stays |
+| `... log of job J (storage HOST): ...` | the storage behind the redirect refused or did not answer | start the same dispatch again later |
+| `no evidence: ...` | the fetching step did not run or failed, or a fetched file was changed | read the fetching step's message |
+| `the logs of the ended run were fetched (N job log(s)), but none shows this usage and this count ...` | the logs are there; the values entered are not the ones the run reported. One line per job says what was found (`matches`, `differs`, `absent`, `ambiguous`) | compare `reservation`, `usage`, `counted` with the publish job's `AEO_RID`, `AEO_USAGE`, `AEO_COUNTED` |
+
+A failed fetch and "not found in the log" are different messages on purpose; neither writes anything.

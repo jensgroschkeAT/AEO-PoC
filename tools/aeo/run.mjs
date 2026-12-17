@@ -16,6 +16,7 @@ import { costMicro, costProblem, countSurchargeMicro, runnerBoundMicro } from ".
 import { readUntrustedFile } from "./intake.mjs";
 import { runAgent, MODEL, MAX_MICRO, NOTHING_SENT, COUNT_SENT, STOPPED } from "./agent.mjs";
 import * as publisher from "./publisher.mjs";
+import { fetchOldRunLogs, findProof, loadOldRunLogs, RetrievalError } from "./old-run.mjs";
 
 const env = process.env;
 const [step, kindArg] = process.argv.slice(2);
@@ -113,6 +114,8 @@ function context() {
   return { order, policy, ledger, st, entry, fence, fail, stop };
 }
 const tip = (st) => { out("tip", st.tip ?? ""); };
+/** Where the job logs of an ended run are kept between the two steps of a correction (same job, same runner). */
+const oldRunDir = () => resolve(env.AEO_OLD_RUN_LOGS || join(env.RUNNER_TEMP ?? WORK, "aeo-old-run-logs"));
 
 // ---- mock models: they answer like a model would, as text ---------------------
 const SCENARIO = env.AEO_SCENARIO ?? "approve";
@@ -244,11 +247,29 @@ const steps = {
   },
 
   /**
+   * Fetches the job logs of an ended run for the correction that follows. Reads only; writes the
+   * logs unchanged into this job's own temporary directory. No ledger access, no model.
+   * A log that cannot be fetched ends this step with the reason - it is never "not found".
+   */
+  async "old-run-logs"() {
+    preflight();
+    if (env.GITHUB_EVENT_NAME !== TRIGGER) exit(1, "reading an old run needs an explicit dispatch");
+    const dir = oldRunDir();
+    let manifest;
+    try { manifest = await fetchOldRunLogs({ repo: env.GITHUB_REPOSITORY, runId: env.AEO_OLD_RUN_ID ?? "", token: env.AEO_READ_TOKEN, dir }); }
+    catch (e) { if (e instanceof RetrievalError) exit(1, `could not fetch the logs of run ${String(env.AEO_OLD_RUN_ID ?? "").slice(0, 20)}: ${e.message}`); throw e; }
+    say(`run ${manifest.runId}: status ${manifest.status}, conclusion ${manifest.conclusion}; ${manifest.jobs.length} job log(s) fetched`);
+    for (const j of manifest.jobs) say(`  job ${j.id} (${j.name}): ${j.bytes} bytes, sha256 ${j.sha256}`);
+  },
+
+  /**
    * Authorised correction of one booking that was made at the maximum because the usage could not be
    * priced at the time. Ledger only; no model is called and nothing is unlocked.
-   * The usage is the one the ended run reported (its `AEO_USAGE` job output); it is priced with the
-   * code of this commit. Without `confirm` nothing is written: the step prints the amount it would
-   * book. With `confirm` equal to that amount, it appends the correction.
+   * The usage is the one the ended run reported (its `AEO_USAGE` job output). It must stand in one
+   * of that run's own job logs, fetched by the step before this one, together with the reservation
+   * and the count; it is priced with the code of this commit. Without `confirm` nothing is
+   * written: the step prints the amount it would book. With `confirm` equal to that amount, it
+   * appends the correction.
    */
   correct() {
     preflight();
@@ -259,14 +280,25 @@ const steps = {
     const s = ledger.snapshot();
     const r = s.reservations[rid];
     if (!r) exit(1, "unknown reservation");
-    if (!r.meta?.runId || r.meta.runId !== env.AEO_OLD_RUN_ID || env.AEO_OLD_RUN_STATUS !== "completed") exit(1, "the run of this reservation is not proven to have ended");
     if (r.orderId !== env.AEO_ORDER || !MODEL[r.meta?.kind]) exit(1, "reservation does not belong to this order");
     const model = MODEL[r.meta.kind];
     const raw = String(env.AEO_USAGE ?? "");
     const usage = /^[A-Za-z0-9+/=]{1,4000}$/.test(raw) ? unb64(raw) : null;
     const counted = /^[0-9]{1,9}$/.test(env.AEO_COUNTED ?? "") ? Number(env.AEO_COUNTED) : null;
     if (usage === null || counted === null) exit(1, "the usage and the count of the ended run are needed, as that run reported them");
-    if (env.AEO_USAGE_IN_OLD_RUN !== "true") exit(1, "the log of the ended run does not show this usage and this count for this reservation");
+    // Where the figures come from: the logs of the run this reservation was made in, and nothing else.
+    let old;
+    try { old = loadOldRunLogs(oldRunDir()); }
+    catch (e) { if (e instanceof RetrievalError) exit(1, `no evidence: ${e.message}`); throw e; }
+    if (!r.meta?.runId || old.manifest.runId !== r.meta.runId || old.manifest.runId !== env.AEO_OLD_RUN_ID) exit(1, "the fetched logs are not those of the run this reservation was made in");
+    if (old.manifest.repo !== env.GITHUB_REPOSITORY) exit(1, "the fetched logs are from another repository");
+    if (old.manifest.status !== "completed") exit(1, "the run of this reservation is not proven to have ended");
+    const { proof, seen } = findProof(old.logs, { rid, usage: raw, counted: String(counted) });
+    if (!proof) {
+      for (const line of seen) say(line);
+      exit(1, `the logs of the ended run were fetched (${old.logs.length} job log(s)), but none shows this usage and this count for this reservation`);
+    }
+    say(`evidence: job ${proof.jobId} of run ${old.manifest.runId} reports this reservation, usage and count (log sha256 ${proof.logSha256})`);
     const cost = costMicro(model, usage), surcharge = countSurchargeMicro(model, counted);
     if (cost === null || surcharge === null) exit(1, `this usage is not priced: ${costProblem(model, usage) ?? "count not usable"}`);
     const corrected = cost + surcharge;
@@ -275,7 +307,7 @@ const steps = {
     if (env.AEO_CONFIRM !== String(corrected)) exit(1, "confirm does not match the amount priced from this usage");
     const by = env.GITHUB_TRIGGERING_ACTOR ?? env.GITHUB_ACTOR;
     let res;
-    try { res = ledger.correctUnknownCost(rid, corrected, { by, evidence: `log of run ${r.meta.runId}; usage sha256 ${sha256(raw)}; count ${counted}; priced by ${String(env.GITHUB_SHA).slice(0, 12)}` }); }
+    try { res = ledger.correctUnknownCost(rid, corrected, { by, evidence: `run ${r.meta.runId} job ${proof.jobId} log sha256 ${proof.logSha256}; usage sha256 ${sha256(raw)}; count ${counted}; priced by ${String(env.GITHUB_SHA).slice(0, 12)}` }); }
     catch (e) { if (e instanceof RefusedError) exit(1, `refused: ${e.message}`); throw e; }
     say(`corrected: ${res.deltaMicro} micro-USD; spent is now ${res.spentMicro} micro-USD; budget locked: ${res.locked}`);
   },
