@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -9,10 +9,10 @@
     "maxActiveOrders": 1
   },
   "budget": {
-    "spentMicro": 0,
-    "reservedMicro": 4000000,
-    "locked": false,
-    "lockReason": null
+    "spentMicro": 4000000,
+    "reservedMicro": 0,
+    "locked": true,
+    "lockReason": "invalid cost reported for 83773e68ac03da9e:a1:develop:0"
   },
   "orders": {
     "poc-glossary": {
@@ -44,13 +44,15 @@
     "83773e68ac03da9e:a1:develop:0": {
       "orderId": "poc-glossary",
       "maxMicro": 4000000,
-      "state": "held",
+      "state": "settled-unknown-cost",
       "meta": {
         "runId": "50026243855",
         "runAttempt": "1",
         "kind": "develop",
         "cycle": 0
-      }
+      },
+      "actualMicro": 4000000,
+      "outcome": "model-request-sent"
     }
   },
   "charges": [
