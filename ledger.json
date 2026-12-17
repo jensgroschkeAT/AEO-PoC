@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "genesis": "d477b78b21754628c33ae3b8",
+  "limits": {
+    "capMicro": 50000000,
+    "warnMicro": 40000000,
+    "reserveMicro": 5000000,
+    "maxCycles": 3,
+    "maxActiveOrders": 1
+  },
+  "budget": {
+    "spentMicro": 0,
+    "reservedMicro": 0,
+    "locked": false,
+    "lockReason": null
+  },
+  "orders": {},
+  "reservations": {},
+  "charges": [
+    {
+      "micro": 0,
+      "reason": "bootstrap by jensgroschkeAT"
+    }
+  ]
+}
