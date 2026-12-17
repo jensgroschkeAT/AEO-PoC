@@ -6,7 +6,10 @@
 //            documented as the exact input count; whether it is billed is not documented
 //   request  service_tier "default" (standard price; "auto" would follow a project setting)
 //   answer   service_tier must be "default" (the response names the tier actually used when the
-//            parameter is set); model is the requested id or a dated snapshot of it
+//            parameter is set); model is the requested id or a dated snapshot of it;
+//            tool_usage (hosted tools, billed apart from usage), when present, must be all zero;
+//            usage.input_tokens_details may carry cache_write_tokens and their split by retention
+//            (prompt caching is automatic; see pricing.mjs for the rates)
 
 import { requestJson, AdapterError } from "./http.mjs";
 import { checkCount, checkSize, countFailed, distrusted, lastLook, refuse, sameModel, usageProblem } from "./contract.mjs";
@@ -16,6 +19,8 @@ export const ENDPOINT = `${BASE}/responses`;
 export const COUNT_ENDPOINT = `${BASE}/responses/input_tokens`;
 const auth = (apiKey) => ({ authorization: `Bearer ${apiKey}` });
 const SNAPSHOT = /^\d{4}-\d{2}-\d{2}$/;
+/** True when a value holds a number other than zero anywhere inside it. */
+const anyCount = (v, depth = 0) => (typeof v === "number" ? v !== 0 : v !== null && typeof v === "object" && (depth > 6 || Object.values(v).some((x) => anyCount(x, depth + 1))));
 
 /** Free availability check for the runbook preflight: no model is called. */
 export async function modelAvailable({ apiKey, model, timeoutMs, fetchImpl }) {
@@ -48,6 +53,7 @@ export async function callOpenAI({ apiKey, model, system, user, maxOutputTokens,
   if (json.service_tier !== "default") throw broken("served by an unexpected service tier");
   if (json.background === true) throw broken("ran as a background request");
   if (Array.isArray(json.tools) && json.tools.length > 0) throw broken("tools were attached");
+  if (anyCount(json.tool_usage)) throw broken("hosted tool usage reported");
   if (json.output.some((o) => o?.type !== "message" && o?.type !== "reasoning")) throw broken("unexpected output item");
   const over = usageProblem(model, usage, counted, maxOutputTokens);
   if (over) throw broken(over);

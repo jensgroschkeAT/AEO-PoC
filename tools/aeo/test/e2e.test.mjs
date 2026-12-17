@@ -409,3 +409,135 @@ test("E31 usage that cannot be priced books the whole reservation and locks the 
     assert.deepEqual([r.next, res.state, res.outcome, ...money(w).slice(0, 3)], ["FAILED", "settled-unknown-cost", "model-request-sent", 4_000_000, 0, true], JSON.stringify(usage));
   }
 });
+
+// ---- AEO-05b: usage contract and recovery of a lock ------------------------------
+const b64 = (v) => Buffer.from(JSON.stringify(v)).toString("base64");
+/** Usage and count of the first real development request, as that run reported them. */
+const FIRST_USAGE = { input_tokens: 762, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, output_tokens: 676, output_tokens_details: { thinking_tokens: 377 }, service_tier: "standard", inference_geo: "global", speed: "standard" };
+const FIRST_COUNTED = "762", FIRST_MICRO = 12_466;
+
+test("E32 the usage of the first real request settles at its real cost and locks nothing", () => {
+  const w = world();
+  const r = drive(w, { publishEnv: () => ({ AEO_USAGE: b64(FIRST_USAGE), AEO_COUNTED: FIRST_COUNTED }) });
+  const res = Object.values(w.peek().reservations)[0];
+  assert.deepEqual([res.state, res.outcome, res.actualMicro, w.peek().budget.locked], ["settled", "model-request-sent", FIRST_MICRO, false], w.log.join("\n"));
+  assert.equal(r.next, "APPROVED", w.log.join("\n"));
+  // Fast mode is not a standard rate: the same usage at another speed books the reservation and locks, and the log says why.
+  const w2 = world();
+  const r2 = drive(w2, { publishEnv: () => ({ AEO_USAGE: b64({ ...FIRST_USAGE, speed: "fast" }), AEO_COUNTED: FIRST_COUNTED }) });
+  assert.deepEqual([r2.next, ...money(w2).slice(0, 3)], ["FAILED", 4_000_000, 0, true]);
+  assert.match(w2.log.join("\n"), /budget locked after develop/);
+  assert.match(r2.last.text, /develop usage not priced: speed is not standard/);
+});
+
+/** The real ledger as the first real run left it: one model request booked at its maximum, the budget locked. */
+function lockedWorld() {
+  const w = world(REAL);
+  const b = w.step("bootstrap");
+  w.env.AEO_LEDGER_GENESIS = b.out.genesis;
+  const oldRun = "50026243855", rid = "83773e68ac03da9e:a1:develop:0";
+  const l = w.direct();
+  const fence = l.openOrder("poc-glossary", "83773e68ac03da9e", { maxCycles: 1 }).order.attempt;
+  l.setStatus("poc-glossary", "running", { run: { runId: oldRun, mode: "real" } }, fence);
+  l.reserve(rid, "poc-glossary", 4_000_000, fence, { runId: oldRun, runAttempt: "1", kind: "develop", cycle: 0 });
+  l.settle(rid, null, { outcome: "model-request-sent" });
+  l.setStatus("poc-glossary", "aeo:failed", { reason: "budget locked after develop" }, fence);
+  const proof = { AEO_RID: rid, AEO_OLD_RUN_ID: oldRun, AEO_OLD_RUN_STATUS: "completed", AEO_USAGE: b64(FIRST_USAGE), AEO_COUNTED: FIRST_COUNTED, AEO_USAGE_IN_OLD_RUN: "true", GITHUB_RUN_ID: "maintenance" };
+  const history = () => git(w.remote, ["rev-list", "refs/heads/aeo-ledger"]).split("\n");
+  return { w, rid, oldRun, proof, history };
+}
+
+test("E33 correction: shows first, writes only on confirmation, appends, changes no earlier booking and does not unlock", () => {
+  const { w, rid, proof, history } = lockedWorld();
+  const before = w.peek(), commits = history();
+  assert.deepEqual([before.budget.spentMicro, before.budget.locked, before.reservations[rid].state], [4_000_000, true, "settled-unknown-cost"]);
+  // Without confirmation: the amount is shown, nothing is written.
+  const show = w.step("correct", null, proof);
+  assert.equal(show.status, 0, show.text);
+  assert.match(show.text, /booked 4000000 micro-USD \(settled-unknown-cost\); priced now: 9113 model request \+ 3353 token count = 12466 micro-USD/);
+  assert.match(show.text, /nothing written\. To book the correction, start again with confirm=12466/);
+  assert.deepEqual(w.peek(), before);
+  // Everything that is not exactly this case is refused, and nothing is written.
+  for (const [over, why] of [[{ AEO_CONFIRM: "12465" }, /confirm does not match/], [{ AEO_CONFIRM: "1" }, /confirm does not match/],
+    [{ AEO_CONFIRM: "12466", AEO_USAGE_IN_OLD_RUN: "false" }, /log of the ended run does not show/], [{ AEO_CONFIRM: "12466", AEO_USAGE_IN_OLD_RUN: "" }, /log of the ended run does not show/],
+    [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_STATUS: "in_progress" }, /not proven to have ended/], [{ AEO_CONFIRM: "12466", AEO_OLD_RUN_ID: "1" }, /not proven to have ended/],
+    [{ AEO_CONFIRM: "12466", AEO_RID: "83773e68ac03da9e:a1:review:0" }, /unknown reservation/], [{ AEO_CONFIRM: "12466", AEO_ORDER: "other-order" }, /does not belong to this order/],
+    [{ AEO_CONFIRM: "12466", AEO_COUNTED: "" }, /usage and the count/], [{ AEO_CONFIRM: "12466", AEO_USAGE: "not base64 !" }, /usage and the count/],
+    [{ AEO_USAGE: b64({ ...FIRST_USAGE, speed: "fast" }) }, /not priced: speed is not standard/], [{ AEO_USAGE: b64({ untrusted: "x" }) }, /not priced: unknown field 'untrusted'/],
+    [{ AEO_CONFIRM: "12466", GITHUB_EVENT_NAME: "pull_request" }, /real mode needs workflow_dispatch/], [{ AEO_CONFIRM: "12466", GITHUB_ACTOR: "stranger" }, /not an authorised starter/],
+    [{ AEO_CONFIRM: "12466", AEO_APPROVED_SHA: "f".repeat(40) }, /not the released one/], [{ AEO_CONFIRM: "12466", AEO_MODE: "mock" }, /real ledger only/]]) {
+    const r = w.step("correct", null, { ...proof, ...over });
+    assert.notEqual(r.status, 0, JSON.stringify(over));
+    assert.match(r.text, why, JSON.stringify(over));
+  }
+  assert.deepEqual([w.peek(), history()], [before, commits], "no refused attempt wrote anything");
+  // The confirmed correction: one new version on top of the old ones.
+  const done = w.step("correct", null, { ...proof, AEO_CONFIRM: "12466" });
+  assert.equal(done.status, 0, done.text);
+  assert.match(done.text, /corrected: -3987534 micro-USD; spent is now 12466 micro-USD; budget locked: true/);
+  const after = w.peek();
+  assert.deepEqual(after.reservations, before.reservations, "the booking itself is untouched");
+  assert.deepEqual([after.charges, after.orders], [before.charges, before.orders]);
+  assert.deepEqual([after.budget.spentMicro, after.budget.reservedMicro, after.budget.locked, after.budget.lockReason], [12_466, 0, true, before.budget.lockReason]);
+  assert.equal(after.corrections.length, 1);
+  const c = after.corrections[0];
+  assert.deepEqual([c.reservationId, c.bookedMicro, c.correctedMicro, c.deltaMicro, c.by, c.version], [rid, 4_000_000, 12_466, -3_987_534, PO, after.version]);
+  assert.match(c.evidence, /^log of run 50026243855; usage sha256 [0-9a-f]{64}; count 762; priced by [0-9a-f]{12}$/);
+  assert.equal(Ledger.effectiveMicro(after, rid), 12_466);
+  assert.deepEqual(history().slice(1), commits, "every earlier version is still there, in the same order");
+  assert.equal(after.version, before.version + 1);
+  // Once only.
+  assert.match(w.step("correct", null, { ...proof, AEO_CONFIRM: "12466" }).text, /already corrected/);
+  // Still locked: no new run, whatever was corrected.
+  assert.match(w.step("authorize", null, { GITHUB_RUN_ID: "next-run" }).text, /refused: budget locked/);
+});
+
+test("E34 unlock: a separate, confirmed and recorded act; afterwards a new run can start and the history is complete", () => {
+  const { w, rid, proof, history } = lockedWorld();
+  const un = (over = {}) => w.step("unlock", null, { GITHUB_RUN_ID: "maintenance-2", ...over });
+  // Before any correction the open booking is named.
+  const show = un();
+  assert.equal(show.status, 0, show.text);
+  assert.match(show.text, new RegExp(`locked: invalid cost reported for ${rid}; spent 4000000 micro-USD, reserved 0; bookings at the maximum without a correction: ${rid}`));
+  assert.match(show.text, /nothing written\. To unlock, start again with confirm=4000000 and a note/);
+  assert.equal(w.step("correct", null, { ...proof, AEO_CONFIRM: "12466" }).status, 0);
+  const before = w.peek(), commits = history();
+  assert.match(un().text, /spent 12466 micro-USD, reserved 0; bookings at the maximum without a correction: none/);
+  for (const [over, why] of [[{ AEO_CONFIRM: "4000000", AEO_NOTE: "compared with the provider's cost page" }, /confirm does not match the spent amount/],
+    [{ AEO_CONFIRM: "12466" }, /note of at least 20 characters/], [{ AEO_CONFIRM: "12466", AEO_NOTE: "ok" }, /note of at least 20 characters/],
+    [{ AEO_CONFIRM: "12466", AEO_NOTE: "compared with the provider's cost page", GITHUB_TRIGGERING_ACTOR: "stranger" }, /not an authorised starter/],
+    [{ AEO_CONFIRM: "12466", AEO_NOTE: "compared with the provider's cost page", GITHUB_EVENT_NAME: "pull_request" }, /real mode needs workflow_dispatch/],
+    [{ AEO_CONFIRM: "12466", AEO_NOTE: "compared with the provider's cost page", AEO_MODE: "mock" }, /real ledger only/]]) {
+    const r = un(over);
+    assert.notEqual(r.status, 0, JSON.stringify(over));
+    assert.match(r.text, why, JSON.stringify(over));
+  }
+  assert.deepEqual([w.peek(), history()], [before, commits]);
+  const done = un({ AEO_CONFIRM: "12466", AEO_NOTE: "compared with the provider's cost page: 0.01 USD" });
+  assert.equal(done.status, 0, done.text);
+  const after = w.peek();
+  assert.deepEqual([after.budget.locked, after.budget.lockReason, after.budget.spentMicro], [false, null, 12_466]);
+  assert.deepEqual(after.charges.at(-1), { micro: 0, reason: `unlock by ${PO}: compared with the provider's cost page: 0.01 USD`, lifted: `invalid cost reported for ${rid}` });
+  assert.deepEqual([after.reservations, after.corrections], [before.reservations, before.corrections]);
+  assert.deepEqual(history().slice(1), commits);
+  assert.match(un({ AEO_CONFIRM: "12466", AEO_NOTE: "compared with the provider's cost page" }).text, /the budget is not locked/);
+  // The ledger still passes its own integrity check (one commit per version, no merges), and a new run is authorised.
+  const a = w.step("authorize", null, { GITHUB_RUN_ID: "next-run" });
+  assert.equal(a.out.next, "RUN", a.text);
+  assert.equal(order(w).attempt, 2);
+  assert.equal(w.peek().reservations[rid].state, "settled-unknown-cost", "the first booking keeps its state for good");
+});
+
+test("E35 a lock that is the budget itself cannot be lifted, and a correction never raises a booking", () => {
+  const { w, rid, proof } = lockedWorld();
+  const l = w.direct();
+  assert.throws(() => l.correctUnknownCost(rid, 4_000_001, { by: PO, evidence: "x" }), /not above what was booked/);
+  for (const bad of [0, -1, 1.5, "12466", null, NaN]) assert.throws(() => l.correctUnknownCost(rid, bad, { by: PO, evidence: "x" }), /positive integer/, String(bad));
+  assert.throws(() => l.correctUnknownCost(rid, 12_466, { by: "", evidence: "x" }), /name and its evidence/);
+  assert.throws(() => l.correctUnknownCost(rid, 12_466, { by: PO }), /name and its evidence/);
+  assert.throws(() => l.correctUnknownCost("nope", 1, { by: PO, evidence: "x" }), /unknown reservation/);
+  l.charge(41_500_000, "spend up to the usable budget and beyond");
+  assert.match(w.step("unlock", null, { AEO_CONFIRM: "45500000", AEO_NOTE: "an attempt to lift a lock that is the budget", GITHUB_RUN_ID: "m" }).text, /spend exceeds the usable budget; it cannot be unlocked/);
+  assert.equal(w.peek().budget.locked, true);
+  assert.equal(w.step("correct", null, { ...proof, AEO_CONFIRM: "12466" }).status, 0, "a correction is still possible and may bring the spend back under the limit");
+});

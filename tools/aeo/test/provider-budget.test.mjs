@@ -43,7 +43,7 @@ test("H2 pricing: regional uplift is part of every booked cost and every bound; 
   assert.equal(costMicro("gpt-6.1-sol", oUsage(100_000, 0)), 220_000);
   const cached = { input_tokens: 100_000, input_tokens_details: { cached_tokens: 100_000 }, output_tokens: 0, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 100_000 };
   assert.equal(costMicro("gpt-6.1-sol", cached), 220_000, "cached input at the full input rate");
-  assert.equal(costMicro("gpt-6.1-sol", { ...cached, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 100_000 } }), 275_000, "cache writes at their higher rate");
+  assert.equal(costMicro("gpt-6.1-sol", { ...cached, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 100_000 } }), 550_000, "cache writes without a split by retention at the dearest write rate");
   assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 100_000 }), 220_000);
   assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 1, output_tokens: 1, service_tier: "priority" }), null);
   assert.equal(costMicro("claude-sonnet-5-5", { input_tokens: 1, output_tokens: 1, service_tier: "batch" }), null);

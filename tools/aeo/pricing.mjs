@@ -20,12 +20,19 @@ export const PRICE_SOURCES = {
   checked: "2026-12-17",
   "claude-sonnet-5-5": ["https://platform.claude.com/docs/en/models/sonnet-5-5/overview", "https://platform.claude.com/docs/en/about-claude/pricing", "https://platform.claude.com/docs/en/build-with-claude/token-counting", "https://platform.claude.com/docs/en/api/service-tiers"],
   "gpt-6.1-sol": ["https://developers.openai.com/api/docs/models/gpt-6.1-sol", "https://developers.openai.com/api/docs/pricing", "https://developers.openai.com/api/docs/guides/token-counting", "https://developers.openai.com/api/docs/guides/priority-processing"],
+  // Shape of the usage objects: the providers' own SDK type definitions and the pages that explain the fields.
+  usage: {
+    anthropic: ["https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/usage.py", "https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/output_tokens_details.py", "https://claude.com/changelog/thinking-tokens-in-usage", "https://platform.claude.com/docs/en/build-with-claude/extended-thinking", "https://platform.claude.com/docs/en/build-with-claude/fast-mode"],
+    openai: ["https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_usage.py", "https://developers.openai.com/api/docs/guides/prompt-caching"],
+  },
 };
 
 /**
  * micro-USD per million tokens, standard tier, short context.
- * `cacheWrite` is the dearest cache-write rate (Anthropic: 1 hour). Cache reads are cheaper than
- * input at both providers and are booked at the full input rate.
+ * `cacheWrite` is the dearest cache-write rate at Anthropic (1 hour). OpenAI has two: `cacheWrite`
+ * for the default 30-minute retention (1.25x input) and `cacheWriteLong` for 12 hours (2.5x input);
+ * a write that the usage does not attribute to the short retention is booked at the long rate.
+ * Cache reads are cheaper than input at both providers and are booked at the full input rate.
  * `longContextAbove`: input size above which the provider bills the whole request at higher rates
  * (OpenAI: 2x input, 1.5x output above 272,000 input tokens). Such a request is never sent (see
  * MAX_INPUT_TOKENS); usage reporting one is not priced here but treated as unexpected.
@@ -33,8 +40,8 @@ export const PRICE_SOURCES = {
 export const PRICES = {
   "claude-sonnet-5-5": { provider: "anthropic", input: 2_000_000, output: 10_000_000, cacheWrite: 4_000_000 },
   "claude-opus-5-5": { provider: "anthropic", input: 4_000_000, output: 20_000_000, cacheWrite: 8_000_000 },
-  "gpt-6.1-sol": { provider: "openai", input: 2_000_000, output: 10_000_000, cacheWrite: 2_500_000, longContextAbove: 272_000 },
-  "gpt-6.1-terra": { provider: "openai", input: 1_000_000, output: 5_000_000, cacheWrite: 1_250_000, longContextAbove: 272_000 },
+  "gpt-6.1-sol": { provider: "openai", input: 2_000_000, output: 10_000_000, cacheWrite: 2_500_000, cacheWriteLong: 5_000_000, longContextAbove: 272_000 },
+  "gpt-6.1-terra": { provider: "openai", input: 1_000_000, output: 5_000_000, cacheWrite: 1_250_000, cacheWriteLong: 2_500_000, longContextAbove: 272_000 },
 };
 
 /** Largest input, by the provider's own count, that is ever sent. Far below every long-context threshold. */
@@ -65,46 +72,96 @@ function total(...parts) {
   const v = (sum * UPLIFT_NUM + UPLIFT_DEN - 1n) / UPLIFT_DEN;
   return v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : null;
 }
-const onlyKeys = (obj, allowed) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.keys(obj).every((k) => allowed.includes(k));
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+/** Names the first key that is not on the list, cut down to harmless characters: the name comes from a provider. */
+const strange = (obj, allowed) => { const k = Object.keys(obj).find((x) => !allowed.includes(x)); return k === undefined ? null : `unknown field '${k.replace(/[^A-Za-z0-9_]/g, "?").slice(0, 40)}'`; };
+/** Dearest input-side rate of a model: what a bound has to assume for every input token. */
+const dearest = (p) => Math.max(p.input, p.cacheWrite, p.cacheWriteLong ?? 0);
 
-/** Anthropic Messages API usage. Cache reads are charged at the full input rate, cache writes at the 1-hour rate. */
+// Both pricing functions return micro-USD, or a short reason why the usage is not priced. The reason
+// is for the log only; the ledger treats every reason alike (whole reservation, budget locked).
+// A field is accepted only when it is known what it means for the invoice. An unknown field is a
+// reason: it may be a breakdown, it may be a surcharge, and the code cannot tell which.
+
+/**
+ * Anthropic Messages API usage. Cache reads are charged at the full input rate, cache writes at the 1-hour rate.
+ * `output_tokens_details.thinking_tokens` is a breakdown of `output_tokens` ("how many of the billed
+ * output tokens were thinking tokens", always <= output_tokens). It is checked and never added: the
+ * thinking tokens are already paid for in `output_tokens`.
+ * `speed` names the inference speed. Only "standard" is a standard rate; "fast" is billed at a multiple.
+ */
 function anthropic(p, u) {
-  if (!onlyKeys(u, ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation", "server_tool_use", "service_tier", "inference_geo"])) return null;
-  if (!plausible(u.input_tokens) || !plausible(u.output_tokens)) return null;
+  if (!isObject(u)) return "usage is not an object";
+  const odd = strange(u, ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "cache_creation", "server_tool_use", "service_tier", "inference_geo", "output_tokens_details", "speed"]);
+  if (odd) return odd;
+  if (!plausible(u.input_tokens) || !plausible(u.output_tokens)) return "token count not plausible";
   const write = u.cache_creation_input_tokens ?? 0, read = u.cache_read_input_tokens ?? 0;
-  if (!plausible(write) || !plausible(read)) return null;
+  if (!plausible(write) || !plausible(read)) return "cache token count not plausible";
   if (u.cache_creation != null) {
-    if (!onlyKeys(u.cache_creation, ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"])) return null;
+    if (!isObject(u.cache_creation) || strange(u.cache_creation, ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"])) return "cache_creation has an unexpected shape";
     const a = u.cache_creation.ephemeral_5m_input_tokens ?? 0, b = u.cache_creation.ephemeral_1h_input_tokens ?? 0;
-    if (!isCount(a) || !isCount(b) || a + b !== write) return null;
+    if (!isCount(a) || !isCount(b) || a + b !== write) return "cache_creation does not add up";
   }
-  // No server tools, no priority tier, no regional surcharge are ever requested; anything else is unexpected.
-  if (u.server_tool_use != null && !(onlyKeys(u.server_tool_use, Object.keys(u.server_tool_use)) && Object.values(u.server_tool_use).every((v) => v === 0))) return null;
-  if (u.service_tier != null && u.service_tier !== "standard") return null;
-  if (u.inference_geo != null && !["global", "not_available"].includes(u.inference_geo)) return null;
-  return total(part(u.input_tokens + read, p.input), part(write, p.cacheWrite), part(u.output_tokens, p.output));
+  if (u.output_tokens_details != null) {
+    if (!isObject(u.output_tokens_details) || strange(u.output_tokens_details, ["thinking_tokens"])) return "output_tokens_details has an unexpected shape";
+    const thinking = u.output_tokens_details.thinking_tokens ?? 0;
+    if (!isCount(thinking) || thinking > u.output_tokens) return "thinking tokens exceed the output tokens";
+  }
+  // No server tools, no priority tier, no regional surcharge, no fast mode are ever requested; anything else is unexpected.
+  if (u.server_tool_use != null && !(isObject(u.server_tool_use) && Object.values(u.server_tool_use).every((v) => v === 0))) return "server tool use reported";
+  if (u.service_tier != null && u.service_tier !== "standard") return "service tier is not standard";
+  if (u.inference_geo != null && !["global", "not_available"].includes(u.inference_geo)) return "region is not the default";
+  if (u.speed != null && u.speed !== "standard") return "speed is not standard";
+  return total(part(u.input_tokens + read, p.input), part(write, p.cacheWrite), part(u.output_tokens, p.output)) ?? "amount not representable";
 }
 
-/** OpenAI Responses API usage. All input is charged at the full input rate; reasoning tokens are part of output. */
+/**
+ * OpenAI Responses API usage. All input is charged at least at the full input rate; reasoning tokens are part of output.
+ * `cache_write_tokens` are part of `input_tokens`. `cache_write_tokens_details` splits them by
+ * retention; the 30-minute part is booked at the short write rate, everything else - the 12-hour
+ * part and whatever the split leaves unexplained - at the long one.
+ */
 function openai(p, u) {
-  if (!onlyKeys(u, ["input_tokens", "input_tokens_details", "output_tokens", "output_tokens_details", "total_tokens"])) return null;
-  if (!plausible(u.input_tokens) || !plausible(u.output_tokens) || !isCount(u.total_tokens)) return null;
+  if (!isObject(u)) return "usage is not an object";
+  const odd = strange(u, ["input_tokens", "input_tokens_details", "output_tokens", "output_tokens_details", "total_tokens"]);
+  if (odd) return odd;
+  if (!plausible(u.input_tokens) || !plausible(u.output_tokens) || !isCount(u.total_tokens)) return "token count not plausible";
   // Long-context billing changes the rate of the whole request. It can only happen if far more was sent than allowed.
-  if (p.longContextAbove != null && u.input_tokens > p.longContextAbove) return null;
-  if (u.total_tokens !== u.input_tokens + u.output_tokens) return null;
-  if (!onlyKeys(u.input_tokens_details, ["cached_tokens", "cache_write_tokens"]) || !isCount(u.input_tokens_details.cached_tokens)) return null;
-  if (!onlyKeys(u.output_tokens_details, ["reasoning_tokens"]) || !isCount(u.output_tokens_details.reasoning_tokens)) return null;
-  const write = u.input_tokens_details.cache_write_tokens ?? 0;
-  if (!isCount(write) || write > u.input_tokens || u.input_tokens_details.cached_tokens > u.input_tokens) return null;
-  if (u.output_tokens_details.reasoning_tokens > u.output_tokens) return null;
-  return total(part(u.input_tokens - write, p.input), part(write, Math.max(p.input, p.cacheWrite)), part(u.output_tokens, p.output));
+  if (p.longContextAbove != null && u.input_tokens > p.longContextAbove) return "long-context input";
+  if (u.total_tokens !== u.input_tokens + u.output_tokens) return "total does not add up";
+  const i = u.input_tokens_details, o = u.output_tokens_details;
+  if (!isObject(i) || strange(i, ["cached_tokens", "cache_write_tokens", "cache_write_tokens_details"]) || !isCount(i.cached_tokens)) return "input_tokens_details has an unexpected shape";
+  if (!isObject(o) || strange(o, ["reasoning_tokens"]) || !isCount(o.reasoning_tokens)) return "output_tokens_details has an unexpected shape";
+  const write = i.cache_write_tokens ?? 0;
+  if (!isCount(write) || write > u.input_tokens || i.cached_tokens > u.input_tokens) return "cache tokens exceed the input tokens";
+  let short = 0;
+  if (i.cache_write_tokens_details != null) {
+    const d = i.cache_write_tokens_details;
+    if (!isObject(d) || strange(d, ["ttl_30m_tokens", "ttl_12h_tokens"])) return "cache_write_tokens_details has an unexpected shape";
+    const a = d.ttl_30m_tokens ?? 0, b = d.ttl_12h_tokens ?? 0;
+    if (!isCount(a) || !isCount(b) || a + b > write) return "cache_write_tokens_details does not add up";
+    short = a;
+  }
+  if (o.reasoning_tokens > u.output_tokens) return "reasoning tokens exceed the output tokens";
+  return total(part(u.input_tokens - write, p.input), part(short, Math.max(p.input, p.cacheWrite)), part(write - short, dearest(p)), part(u.output_tokens, p.output)) ?? "amount not representable";
 }
+
+const priced = (model, usage, prices) => {
+  const p = prices[model];
+  if (!p) return "no price for this model";
+  return p.provider === "anthropic" ? anthropic(p, usage) : p.provider === "openai" ? openai(p, usage) : "unknown provider";
+};
 
 /** @returns {number|null} micro-USD, or null when the usage cannot be trusted. */
 export function costMicro(model, usage, prices = PRICES) {
-  const p = prices[model];
-  if (!p) return null;
-  return p.provider === "anthropic" ? anthropic(p, usage) : p.provider === "openai" ? openai(p, usage) : null;
+  const v = priced(model, usage, prices);
+  return typeof v === "number" ? v : null;
+}
+
+/** @returns {string|null} why `costMicro` gives no amount for this usage, for the log; null when it does. */
+export function costProblem(model, usage, prices = PRICES) {
+  const v = priced(model, usage, prices);
+  return typeof v === "number" ? null : v;
 }
 
 /** Input tokens the provider reported for the model request, whatever they were billed as. */
@@ -132,7 +189,7 @@ export function allowedInputTokens(counted) {
  * the model request is sent. It is what the ledger will book at most if the provider's usage stays
  * within the allowed input and the output limit - not a limit the provider enforces.
  *   count request    booked as input (OpenAI does not document it as free; Anthropic does, booked anyway)
- *   model input      the allowed input at the dearest input rate (cache write)
+ *   model input      the allowed input at the dearest input rate (the dearest cache write)
  *   output           the full output limit, which includes thinking or reasoning tokens
  *   regional uplift  on everything
  * `requests` is 1: a retry is a new request with a new reservation.
@@ -141,12 +198,13 @@ export function maxRequestMicro(model, { inputTokens, maxOutputTokens, requests 
   const p = prices[model];
   const allowed = allowedInputTokens(inputTokens);
   if (!p || allowed === null || !plausible(maxOutputTokens) || maxOutputTokens === 0 || requests !== 1) return null;
-  const dear = Math.max(p.input, p.cacheWrite);
+  const dear = dearest(p);
   return total(part(inputTokens, dear), part(allowed, dear), part(maxOutputTokens, p.output));
 }
 
 /**
- * Conservative booking for a count request: as if it were billed as input. `counted` is the
+ * Conservative booking for a count request: as if it were billed as input at the default
+ * cache-write rate (a count writes no cache; the long retention plays no part here). `counted` is the
  * provider's count, or - when the count failed after it may have been sent - the size of the
  * request in bytes, which no token count can exceed by more than the provider's own framing.
  */

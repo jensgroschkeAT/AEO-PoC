@@ -66,7 +66,7 @@ Delete `aeo-stop` to continue. Re-running single jobs is blocked by design; star
 | A real order | the first attempt and at most one rework (`REAL_MAX_REWORK` in `tools/aeo/run.mjs`; raising it is a code change and a new reviewed commit) |
 | Reserved per model request | USD 4 (development), USD 1.50 (review); per order at most USD 11 |
 | Input per request | 64,000 tokens by the provider's count; 256,000 bytes before anything is sent |
-| Worst case per request at that input | USD 0.72 (development), USD 0.42 (review), regional uplift included |
+| Worst case per request at that input | USD 0.72 (development), USD 0.82 (review: every input token as a 12-hour cache write), regional uplift included |
 | Preflight | `GET /v1/models/{id}`; no model call |
 | Token count requests | booked as if billed, at both providers |
 
@@ -78,3 +78,37 @@ to `false` and find out why before anything else.
 How far a request got is recorded with its reservation: `nothing-sent`, `count-sent`,
 `count-possibly-sent`, `count-unknown-size`, `model-request-sent`, `model-request-possibly-sent`.
 A count that failed is never booked as free.
+
+## 7. After a lock
+
+A lock means: a booking could not be trusted, or the spend is above the usable budget. Nothing is
+repaired by hand. The ledger branch is never edited, rewritten or force-pushed, and no booking is
+ever removed. A correction is one more entry; the earlier versions stay in the branch history.
+
+| Step | What | Writes |
+|---|---|---|
+| 1 | Leave `AEO_ENABLED` at `false`. | - |
+| 2 | Find the cause. The settling job says why a usage was not priced (`usage not priced: ...`); the usage itself is the `AEO_USAGE` value of that job (base64 of the provider's usage object). | - |
+| 3 | Decide which case it is (table below). | - |
+| 4 | If the code was wrong: fix it by pull request, have the exact commit reviewed, set `AEO_APPROVED_SHA` to it. | repository |
+| 5 | Open the provider's usage and cost page for the day of the run and note what it shows for the request. | - |
+| 6 | `action=correct`, `order`, `old_run_id`, `reservation`, `usage`, `counted`, `confirm` empty. The job checks in the old run's own log that this usage and count belong to this reservation, prices them with the released code and prints the amount. | nothing |
+| 7 | Compare the printed amount with step 5. It must not be below what the provider shows. | - |
+| 8 | The same dispatch with `confirm` set to the printed amount. | one ledger version: an entry in `corrections`, `spentMicro` reduced by the difference |
+| 9 | `action=unlock`, `confirm` empty: prints the lock, the spend and every booking at the maximum that has no correction. | nothing |
+| 10 | The same dispatch with `confirm` set to the spent amount shown and a `note` saying what was checked. | one ledger version: the unlock, with the reason of the lifted lock |
+| 11 | A new run is a new decision: `AEO_ENABLED`, approval of the environment, `action=run`. | - |
+
+Both actions wait for the approval of the environment `aeo-live`, run only on the default branch at
+the released commit, see no model key and call no model. Correcting does not unlock; unlocking does
+not correct.
+
+| Case | Correction | Unlock |
+|---|---|---|
+| The usage kept to the contract and only the code could not read it (a field it did not know yet) | yes, after the fix is reviewed | after the correction |
+| Another tier, speed or region, a hosted tool, or a field whose meaning for the invoice is not documented | no: the amount is not known, the full booking stays | only after the provider setting is fixed and the invoice is checked |
+| A cost above the reservation (`settled-overrun`) | no: the booking is already the real cost | after the cause is understood |
+| The spend is above the usable budget | does not apply | refused: this lock is the budget |
+
+A correction is possible once per reservation, only downwards, only for a model request whose usage
+the provider reported, and only with the usage that the ended run itself logged.

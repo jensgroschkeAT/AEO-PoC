@@ -334,10 +334,48 @@ export class Ledger {
     });
   }
 
-  /** Only a deliberate, recorded act lifts a lock. */
+  /**
+   * Corrects the booking of a model request that was booked at its maximum only because the cost
+   * could not be computed at the time (state `settled-unknown-cost`). Nothing that exists is changed
+   * or removed: the reservation keeps its state and its booked amount, and the correction is a new
+   * entry in `corrections` with the difference. The ledger's history (one commit per version) shows
+   * the booking and the correction side by side. The lock stays; lifting it is a separate act.
+   *   - once per reservation, only downwards or equal, never above the reservation
+   *   - only for a request whose usage the provider reported (`model-request-sent`)
+   * @param {{by: string, evidence: string}} who  who decided, and where the figures come from
+   */
+  correctUnknownCost(reservationId, correctedMicro, { by, evidence } = {}) {
+    return this.update((s) => {
+      const r = s.reservations[reservationId];
+      if (!r) throw new RefusedError("unknown reservation");
+      if (r.state !== "settled-unknown-cost" || r.outcome !== "model-request-sent") throw new RefusedError("only a model request booked at its maximum for an unknown cost can be corrected");
+      if ((s.corrections ?? []).some((c) => c.reservationId === reservationId)) throw new RefusedError("this reservation was already corrected");
+      if (!validMicro(correctedMicro) || correctedMicro === 0 || correctedMicro > r.actualMicro || correctedMicro > r.maxMicro) throw new RefusedError("the corrected amount must be a positive integer not above what was booked");
+      if (!by || !evidence) throw new RefusedError("a correction needs a name and its evidence");
+      const deltaMicro = correctedMicro - r.actualMicro;
+      if (!validMicro(s.budget.spentMicro + deltaMicro)) throw new RefusedError("the correction does not fit the ledger");
+      s.budget.spentMicro = round(s.budget.spentMicro + deltaMicro);
+      (s.corrections ??= []).push({ reservationId, bookedMicro: r.actualMicro, correctedMicro, deltaMicro, by: String(by).slice(0, 60), evidence: String(evidence).slice(0, 300), version: s.version + 1 });
+      return { bookedMicro: r.actualMicro, correctedMicro, deltaMicro, spentMicro: s.budget.spentMicro, locked: s.budget.locked };
+    });
+  }
+
+  /** What an order has really cost: its bookings with every correction applied. */
+  static effectiveMicro(state, reservationId) {
+    const r = state.reservations?.[reservationId];
+    if (!r || !validMicro(r.actualMicro)) return null;
+    return (state.corrections ?? []).filter((c) => c.reservationId === reservationId).reduce((a, c) => a + c.deltaMicro, r.actualMicro);
+  }
+
+  /**
+   * Only a deliberate, recorded act lifts a lock. It is refused when nothing is locked, and while
+   * the spend is above the usable budget - then the lock is the budget itself.
+   */
   unlockBudget(by, note) {
     return this.update((s) => {
-      s.charges.push({ micro: 0, reason: `unlock by ${by}: ${String(note).slice(0, 200)}` });
+      if (!s.budget.locked) throw new RefusedError("the budget is not locked");
+      if (round(s.budget.spentMicro + s.budget.reservedMicro) > round(s.limits.capMicro - (s.limits.reserveMicro ?? 0))) throw new RefusedError("spend exceeds the usable budget; it cannot be unlocked");
+      s.charges.push({ micro: 0, reason: `unlock by ${by}: ${String(note).slice(0, 200)}`, lifted: String(s.budget.lockReason ?? "").slice(0, 200) });
       s.budget.locked = false; s.budget.lockReason = null;
     });
   }
