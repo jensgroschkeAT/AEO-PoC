@@ -1,5 +1,5 @@
 {
-  "version": 20,
+  "version": 21,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -17,7 +17,7 @@
   "orders": {
     "poc-glossary": {
       "key": "0e839dccd2df5962",
-      "status": "aeo:in-review",
+      "status": "aeo:approved",
       "cycles": 0,
       "attempt": 3,
       "headSha": "4187d1f5fae9f10a6556e58e4da673546952260b",
@@ -27,7 +27,8 @@
         "running",
         "aeo:failed",
         "running",
-        "aeo:in-review"
+        "aeo:in-review",
+        "aeo:approved"
       ],
       "maxCycles": 1,
       "cumulative": [
@@ -49,7 +50,17 @@
         "runId": "50111852126"
       },
       "branch": "aeo/0e839dccd2df5962",
-      "acceptance": []
+      "acceptance": [],
+      "merge": {
+        "wouldMerge": false,
+        "reasons": [
+          "order type not qualified for automerge",
+          "main is not protected",
+          "effect of a merge on downstream publishing is unknown"
+        ],
+        "simulated": true
+      },
+      "reviewedSha": "4187d1f5fae9f10a6556e58e4da673546952260b"
     }
   },
   "reservations": {
