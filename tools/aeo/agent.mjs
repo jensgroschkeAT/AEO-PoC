@@ -4,7 +4,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { sha256 } from "./validate-patch.mjs";
+import { sha256, normalizePatch } from "./validate-patch.mjs";
 
 export const MODEL = { develop: "claude-sonnet-5-5", review: "gpt-6.1-sol" };
 export const MAX_MICRO = { develop: 4_000_000, review: 1_500_000 };
@@ -121,9 +121,14 @@ export async function runAgent({ kind, env, root, work, readLedger, stopRequeste
       return { sent: "true", ok: "false", error: String(e?.message ?? "error").slice(0, 200), counted, usage: e?.usage ? Buffer.from(JSON.stringify(e.usage)).toString("base64") : "" };
     }
   }
-  writeFileSync(file, res.text);
+  // A developer answer is normalised before it is stored and before its digest is computed: a missing
+  // final line feed is added, nothing else (see normalizePatch). A verdict is stored as it came.
+  const { text, changed } = kind === "develop" ? normalizePatch(res.text) : { text: res.text, changed: false };
+  writeFileSync(file, text);
   return {
     sent: "true", ok: "true", usage: Buffer.from(JSON.stringify(res.usage ?? null)).toString("base64"),
-    counted: Number.isSafeInteger(res.counted) ? String(res.counted) : "", digest: res.digest ?? sha256(res.text),
+    counted: Number.isSafeInteger(res.counted) ? String(res.counted) : "", digest: res.digest ?? sha256(text),
+    // Not an output for the next job: only said in this job's log.
+    normalized: changed ? "final line feed added" : "",
   };
 }

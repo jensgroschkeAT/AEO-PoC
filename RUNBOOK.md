@@ -134,3 +134,29 @@ log's SHA-256 in the ledger entry.
 | `the logs of the ended run were fetched (N job log(s)), but none shows this usage and this count ...` | the logs are there; the values entered are not the ones the run reported. One line per job says what was found (`matches`, `differs`, `absent`, `ambiguous`) | compare `reservation`, `usage`, `counted` with the publish job's `AEO_RID`, `AEO_USAGE`, `AEO_COUNTED` |
 
 A failed fetch and "not found in the log" are different messages on purpose; neither writes anything.
+
+## The developer's patch
+
+The developer agent's answer is stored as `change.patch`. Exactly one thing is done to it before it
+is stored and before its digest is computed: if its last line does not end with a line feed, one is
+added (`develop: the answer was normalised before it was stored: final line feed added` in the job
+log). Nothing else is repaired, in no job: no trimming, no unwrapping of code fences, no line-end
+conversion, no `git apply --recount`, no second request to the model. The stored file, the digest
+and what is applied are the same bytes.
+
+The publishing job validates the patch before git sees it. Syntax errors are named with their line:
+
+| Message (`patch rejected: ...`) | Meaning |
+|---|---|
+| `line N: the last line does not end with a line feed ...` | an artefact that was not normalised (should not occur), or was changed |
+| `line N: hunk is shorter than its header declares ...` | cut off, or wrong line counts in `@@ -a,b +c,d @@` |
+| `line N: more lines than the hunk header at line M declares` / `content after the end of the hunk ...` | wrong line counts; git alone would drop the surplus lines silently |
+| `line N: diff header without a hunk ...` | a file is named but nothing changes; often a cut-off answer |
+| `line N: file header is incomplete ...`, `hunk before the file header ...` | `--- ` / `+++ ` lines missing or out of order |
+| `line N: markdown code fence ...`, `content before first diff header` | the answer is not the patch alone |
+| `line N: carriage return at the end of a header line ...` | Windows line ends |
+
+A refused patch fails the order; the model call stays charged; the budget is not locked by it. A
+new attempt is a new run and a new decision. One thing no check can see: an answer cut off inside
+the last line of a file. That case is stopped earlier - an answer that ended at the output limit is
+never stored as usable.

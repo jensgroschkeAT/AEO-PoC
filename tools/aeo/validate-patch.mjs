@@ -21,6 +21,22 @@ export function sha256(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/**
+ * The one change ever made to an agent's patch: a missing final line feed is added.
+ * A unified diff is a sequence of lines, each ended by LF; git refuses a patch whose last line is
+ * not ended ("corrupt patch at line N"), although nothing of its content is missing. Models often
+ * leave that last LF out. Nothing else is touched: no trimming, no line-end conversion, no removal
+ * of surrounding text - anything else that is wrong stays wrong and is refused by validatePatch.
+ * Empty and blank answers are returned as they are (and stay refused as "empty patch").
+ * Must run before the patch is stored and before its digest is computed, so that the stored bytes,
+ * the digest and what is applied are the same thing.
+ * @returns {{text: string, changed: boolean}}
+ */
+export function normalizePatch(text) {
+  if (typeof text !== "string" || text.trim() === "" || text.endsWith("\n")) return { text, changed: false };
+  return { text: `${text}\n`, changed: true };
+}
+
 function matches(path, pattern) {
   if (pattern.endsWith("/**")) return path.startsWith(pattern.slice(0, -2));
   return path === pattern;
@@ -51,7 +67,7 @@ export function validatePatch(patch, policy) {
   const files = new Set();
   const maxFiles = policy.maxFiles ?? 10;
   const maxBytes = policy.maxBytes ?? 200_000;
-  const digest = sha256(patch ?? "");
+  const digest = sha256(typeof patch === "string" ? patch : "");
 
   if (typeof patch !== "string" || patch.trim() === "") {
     return { ok: false, files: [], violations: ["empty patch"], digest };
@@ -62,12 +78,26 @@ export function validatePatch(patch, policy) {
   if (Buffer.byteLength(patch, "utf8") > maxBytes) violations.push(`patch larger than ${maxBytes} bytes`);
   if (patch.includes("\u0000")) violations.push("NUL byte in patch");
 
+  // Syntax of the unified diff. Every line, the last one included, ends with LF. A patch without the
+  // final LF is what git calls "corrupt patch at line N" - said here in words, before git is asked.
+  const endsWithLf = patch.endsWith("\n");
+  if (!endsWithLf) violations.push(`line ${patch.split("\n").length}: the last line does not end with a line feed (missing final newline, or the patch is cut off)`);
   const lines = patch.split("\n");
+  if (endsWithLf) lines.pop(); // what follows the final LF is not a line
   let sawHeader = false;
   let inHunk = false;
   let current = null;
   let oldLeft = 0;
   let newLeft = 0;
+  let lineNo = 0;
+  let hunkAt = 0;
+  // Per file: which of "--- " and "+++ " were seen, and whether a hunk followed them.
+  let fileHeader = { minus: false, plus: false, hunks: 0, at: 0 };
+  const fileDone = () => {
+    if (fileHeader.minus !== fileHeader.plus) violations.push(`line ${fileHeader.at}: file header is incomplete (one of '--- ' and '+++ ' is missing)`);
+    if (fileHeader.hunks === 0) violations.push(`line ${fileHeader.at}: diff header without a hunk (nothing to apply for this file; cut off?)`);
+  };
+  const unfinished = () => `line ${hunkAt}: hunk is shorter than its header declares (${Math.max(oldLeft, 0)} old and ${Math.max(newLeft, 0)} new line(s) missing; cut off, or wrong line counts)`;
   const check = (p, what) => {
     for (const problem of pathProblems(p)) violations.push(`${what} '${p}': ${problem}`);
     if (p !== "/dev/null") {
@@ -77,9 +107,12 @@ export function validatePatch(patch, policy) {
   };
 
   for (const line of lines) {
+    lineNo++;
     if (line.startsWith("diff --git ")) {
+      if (sawHeader) fileDone();
+      fileHeader = { minus: false, plus: false, hunks: 0, at: lineNo };
       sawHeader = true;
-      if (inHunk) violations.push("diff header inside an unfinished hunk");
+      if (inHunk) { violations.push("diff header inside an unfinished hunk"); violations.push(unfinished()); }
       inHunk = false;
       if (line.includes('"')) { violations.push("quoted path in diff header"); current = null; continue; }
       const m = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
@@ -93,7 +126,10 @@ export function validatePatch(patch, policy) {
     if (!inHunk && line.startsWith("@@")) {
       // Hunk sizes are tracked so that content cannot hide a second file header.
       const h = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
-      if (!h) { violations.push("unparseable hunk header"); continue; }
+      if (!h) { violations.push("unparseable hunk header"); violations.push(`line ${lineNo}: hunk header is not of the form '@@ -a,b +c,d @@'`); continue; }
+      if (sawHeader && !(fileHeader.minus && fileHeader.plus)) violations.push(`line ${lineNo}: hunk before the file header ('--- ' and '+++ ' lines)`);
+      fileHeader.hunks++;
+      hunkAt = lineNo;
       oldLeft = h[1] === undefined ? 1 : Number(h[1]);
       newLeft = h[2] === undefined ? 1 : Number(h[2]);
       inHunk = oldLeft + newLeft > 0;
@@ -104,11 +140,13 @@ export function validatePatch(patch, policy) {
       if (c === " " || c === undefined) { oldLeft--; newLeft--; }
       else if (c === "-") oldLeft--;
       else if (c === "+") newLeft--;
-      else if (c !== "\\") violations.push("malformed hunk line");
-      if (oldLeft < 0 || newLeft < 0) violations.push("hunk longer than declared");
+      else if (c !== "\\") { violations.push("malformed hunk line"); violations.push(`line ${lineNo}: a hunk line must begin with ' ', '+', '-' or '\\' (hunk at line ${hunkAt} is still open)`); }
+      if (oldLeft < 0 || newLeft < 0) { violations.push("hunk longer than declared"); violations.push(`line ${lineNo}: more lines than the hunk header at line ${hunkAt} declares (wrong line counts)`); }
       if (oldLeft <= 0 && newLeft <= 0) inHunk = false;
       continue;
     }
+    if (line.endsWith("\r")) violations.push(`line ${lineNo}: carriage return at the end of a header line (Windows line ends); every line must end with LF alone`);
+    if (line.startsWith("```")) violations.push(`line ${lineNo}: markdown code fence; the answer must be the patch alone`);
     if (!sawHeader) {
       if (line.trim() !== "") violations.push("content before first diff header");
       continue;
@@ -130,6 +168,8 @@ export function validatePatch(patch, policy) {
       violations.push("binary content not allowed");
     } else if ((m = /^(---|\+\+\+) (.+)$/.exec(line))) {
       const raw = m[2].split("\t")[0];
+      if (m[1] === "---") { if (fileHeader.minus) violations.push(`line ${lineNo}: second '--- ' line for one file`); fileHeader.minus = true; }
+      else { if (fileHeader.plus) violations.push(`line ${lineNo}: second '+++ ' line for one file`); if (!fileHeader.minus) violations.push(`line ${lineNo}: '+++ ' line without a '--- ' line before it`); fileHeader.plus = true; }
       if (raw.includes('"')) { violations.push("quoted path in file header"); continue; }
       const p = raw === "/dev/null" ? raw : raw.replace(/^[ab]\//, "");
       check(p, "path");
@@ -141,8 +181,11 @@ export function validatePatch(patch, policy) {
       // marker for the preceding hunk line
     } else if (line.trim() !== "") {
       violations.push(`unexpected line outside hunk: ${line.slice(0, 60)}`);
+      if (/^[ +-]/.test(line) && hunkAt > 0) violations.push(`line ${lineNo}: content after the end of the hunk at line ${hunkAt} (more lines than its header declares)`);
     }
   }
+  if (inHunk) violations.push(unfinished());
+  if (sawHeader) fileDone();
   if (!sawHeader) violations.push("no diff header found");
   if (files.size > maxFiles) violations.push(`more than ${maxFiles} files`);
 

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runAgent, MAX_MICRO } from "../agent.mjs";
@@ -39,8 +40,49 @@ test("A1 develop: count, then exactly one model request; answer stored as a file
   const w = world(); const f = transport(A_CNT(), reply(200, A_OK));
   const r = await w.go(f);
   assert.deepEqual([r.sent, r.ok, r.counted, f.seen.length], ["true", "true", "1200", 2]);
-  assert.equal(readFileSync(join(w.work, "out/change.patch"), "utf8"), "PATCH");
+  // The stub's answer has no final line feed; the stored answer has exactly one (see A-P1 below).
+  assert.equal(readFileSync(join(w.work, "out/change.patch"), "utf8"), "PATCH\n");
   assert.deepEqual(dec(r.usage), A_OK.usage);
+});
+
+// ---- patch contract: what is stored is what is hashed -------------------------------
+const sha = (b) => createHash("sha256").update(b).digest("hex");
+const answer = (text) => reply(200, { ...A_OK, content: [{ type: "text", text }] });
+const DIFF = "diff --git a/docs/aeo/poc/GLOSSARY.md b/docs/aeo/poc/GLOSSARY.md\nindex 1111111..2222222 100644\n--- a/docs/aeo/poc/GLOSSARY.md\n+++ b/docs/aeo/poc/GLOSSARY.md\n@@ -6 +6,2 @@\n - Verdict: x\n+- Kill switch: x";
+test("A-P1 a developer answer without the final line feed is stored with exactly one; the digest is of the stored bytes", async () => {
+  const w = world(); const r = await w.go(transport(A_CNT(), answer(DIFF)));
+  const stored = readFileSync(join(w.work, "out/change.patch"));
+  assert.equal(stored.toString("utf8"), `${DIFF}\n`);
+  assert.deepEqual([r.ok, r.digest, r.normalized], ["true", sha(stored), "final line feed added"]);
+  assert.notEqual(r.digest, sha(Buffer.from(DIFF)), "not the digest of what the model sent");
+});
+test("A-P2 a developer answer that already ends with a line feed is stored byte for byte", async () => {
+  for (const text of [`${DIFF}\n`, `${DIFF}\n\n`, `${DIFF}\r\n`, ` \n${DIFF}\n`, "```diff\nx\n```\n"]) {
+    const w = world(); const r = await w.go(transport(A_CNT(), answer(text)));
+    const stored = readFileSync(join(w.work, "out/change.patch"));
+    assert.equal(stored.toString("utf8"), text);
+    assert.deepEqual([r.digest, r.normalized], [sha(stored), ""]);
+  }
+});
+test("A-P3 nothing else is repaired: an empty or blank answer stays as it is, a verdict is never touched", async () => {
+  for (const text of ["", "   ", "\t"]) {
+    const w = world(); const r = await w.go(transport(A_CNT(), answer(text)));
+    assert.equal(readFileSync(join(w.work, "out/change.patch"), "utf8"), text);
+    assert.deepEqual([r.digest, r.normalized], [sha(Buffer.from(text)), ""]);
+  }
+  const w = world("review"); const f = transport(O_CNT(), reply(200, O_OK));
+  const r = await w.go(f);
+  const stored = readFileSync(join(w.work, "out/verdict.json"));
+  assert.equal(stored.at(-1) === 0x0a, false, "the stub's verdict has no final line feed and gets none");
+  assert.deepEqual([r.digest, r.normalized], [sha(stored), ""]);
+});
+test("A-P4 normalising sends nothing: still one count and one model request, the same usage and count", async () => {
+  const a = world(), b = world();
+  const fa = transport(A_CNT(), answer(DIFF)), fb = transport(A_CNT(), answer(`${DIFF}\n`));
+  const ra = await a.go(fa), rb = await b.go(fb);
+  assert.deepEqual([fa.seen.length, ra.usage, ra.counted, ra.sent], [fb.seen.length, rb.usage, rb.counted, rb.sent]);
+  assert.equal(fa.seen.length, 2);
+  assert.equal(ra.digest, rb.digest, "both end as the same stored patch");
 });
 test("A2 a re-run of the agent job reaches no provider (run attempt 2, missing, or odd)", async () => {
   for (const attempt of ["2", "", undefined, "01", "1 ", "one"]) {
