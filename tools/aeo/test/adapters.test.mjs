@@ -11,7 +11,7 @@ import { readUntrustedFile } from "../intake.mjs";
 import { reply, transport, A_OK, O_OK } from "./stubs.mjs";
 
 const A_CNT = reply(200, { input_tokens: 1200 }), O_CNT = reply(200, { object: "response.input_tokens", input_tokens: 900 });
-const a = (over = {}) => ({ apiKey: "test-key", model: "claude-sonnet-5-5", system: "S", user: "U", maxOutputTokens: 4000, reservedMicro: 4_000_000, timeoutMs: 1000, ...over });
+const a = (over = {}) => ({ apiKey: "test-key", model: "claude-sonnet-5-5", system: "S", user: "U".repeat(6000), maxOutputTokens: 4000, reservedMicro: 4_000_000, timeoutMs: 1000, ...over });
 const o = (over = {}) => ({ ...a(), model: "gpt-6.1-sol", ...over });
 
 test("anthropic: one count request, one model request, no tools, bounded output", async () => {
@@ -19,16 +19,18 @@ test("anthropic: one count request, one model request, no tools, bounded output"
   const r = await callAnthropic(a({ fetchImpl: f }));
   assert.deepEqual(f.seen.map((s) => s.url), [A_COUNT, A_URL]);
   const body = JSON.parse(f.seen[1].init.body);
-  assert.deepEqual(Object.keys(body).sort(), ["max_tokens", "messages", "model", "system"]);
+  assert.deepEqual(Object.keys(body).sort(), ["max_tokens", "messages", "model", "service_tier", "system"]);
+  assert.equal(body.service_tier, "standard_only");
   assert.deepEqual([body.max_tokens, f.seen[1].init.redirect, r.text, r.counted], [4000, "error", "PATCH", 1200]);
-  assert.equal(costMicro("claude-sonnet-5-5", r.usage), 2400 + 3000);
+  assert.equal(costMicro("claude-sonnet-5-5", r.usage), 5940, "(2400 + 3000) plus the regional uplift");
 });
 test("openai: one count request, one model request, nothing stored, no tools", async () => {
   const f = transport(O_CNT, reply(200, O_OK));
   const r = await callOpenAI(o({ fetchImpl: f }));
   assert.deepEqual(f.seen.map((s) => s.url), [O_COUNT, O_URL]);
   const body = JSON.parse(f.seen[1].init.body);
-  assert.deepEqual([body.store, body.tools, body.max_output_tokens, r.text, r.counted], [false, [], 4000, "{}", 900]);
+  assert.deepEqual([body.store, body.tools, body.background, body.service_tier, body.max_output_tokens, r.text, r.counted], [false, [], false, "default", 4000, "{}", 900]);
+  assert.deepEqual(Object.keys(body).sort(), ["background", "input", "instructions", "max_output_tokens", "model", "service_tier", "store", "tools"]);
 });
 for (const [name, call, base, cnt, ok] of [["anthropic", callAnthropic, a, A_CNT, A_OK], ["openai", callOpenAI, o, O_CNT, O_OK]]) {
   test(`${name}: missing key sends nothing at all`, async () => {
@@ -44,9 +46,8 @@ for (const [name, call, base, cnt, ok] of [["anthropic", callAnthropic, a, A_CNT
     }
   });
   test(`${name}: a request that could exceed its reservation is not sent`, async () => {
-    const big = name === "anthropic" ? reply(200, { input_tokens: 2_000_000 }) : reply(200, { object: "response.input_tokens", input_tokens: 2_000_000 });
-    const f = transport(big);
-    await assert.rejects(call(base({ fetchImpl: f })), (e) => e.requestSent === false && e.counted === 2_000_000 && /exceed/.test(e.message));
+    const f = transport(cnt);
+    await assert.rejects(call(base({ reservedMicro: 1000, fetchImpl: f })), (e) => e.requestSent === false && e.nosend === "bound" && e.counted === (name === "anthropic" ? 1200 : 900) && /exceed/.test(e.message));
     assert.equal(f.seen.length, 1);
   });
   test(`${name}: provider error on the model request is not retried and counts as sent`, async () => {
@@ -72,7 +73,7 @@ for (const [name, call, base, cnt, ok] of [["anthropic", callAnthropic, a, A_CNT
 }
 test("anthropic: tool use or a different model in the answer is rejected", async () => {
   await assert.rejects(callAnthropic(a({ fetchImpl: transport(A_CNT, reply(200, { ...A_OK, content: [{ type: "tool_use", name: "bash" }] })) })), /unexpected content block/);
-  await assert.rejects(callAnthropic(a({ fetchImpl: transport(A_CNT, reply(200, { ...A_OK, model: "claude-opus-5-5" })) })), /unexpected response shape/);
+  await assert.rejects(callAnthropic(a({ fetchImpl: transport(A_CNT, reply(200, { ...A_OK, model: "claude-opus-5-5" })) })), /different model/);
 });
 test("openai: tool calls, another model or a snapshot alias in the answer are rejected", async () => {
   await assert.rejects(callOpenAI(o({ fetchImpl: transport(O_CNT, reply(200, { ...O_OK, output: [{ type: "function_call" }] })) })), /unexpected output item/);

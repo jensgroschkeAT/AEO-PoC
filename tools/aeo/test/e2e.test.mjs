@@ -94,7 +94,7 @@ test("E1 approve: one cycle; only the target file on the agent branch; working r
   const w = world();
   const r = drive(w);
   assert.deepEqual([r.next, r.state], ["APPROVED", "aeo:approved"], w.log.join("\n"));
-  assert.deepEqual(money(w), [2_360_000, 0, false, 2]);
+  assert.deepEqual(money(w), [2_596_000, 0, false, 2]);
   const o = order(w);
   assert.deepEqual([o.merge.wouldMerge, o.cumulative, o.reviewedSha], [false, [{ status: "A", path: TARGET }], o.headSha]);
   assert.match(w.show(o.branch, TARGET), /Kill switch/);
@@ -110,7 +110,7 @@ test("E2 real rework: the second patch edits the reviewed file on the reviewed h
   assert.equal(git(w.remote, ["rev-list", "--count", `${HEAD}..${o.branch}`]), "2", "two commits, the second on top of the first");
   assert.match(w.show(o.branch, TARGET), /- Kill switch/);
   assert.doesNotMatch(w.show(`${o.branch}~1`, TARGET), /Kill switch/);
-  assert.deepEqual(money(w), [4_720_000, 0, false, 4]);
+  assert.deepEqual(money(w), [5_192_000, 0, false, 4]);
 });
 test("E2b a lenient reviewer cannot approve what the order's own check rejects", () => {
   const w = world({ AEO_SCENARIO: "lenient-reviewer" });
@@ -135,13 +135,13 @@ test("E4 endless rework stops after three cycles and escalates", () => {
   const r = drive(w);
   assert.equal(r.next, "ESCALATED", w.log.join("\n"));
   assert.equal(order(w).cycles, 3);
-  assert.deepEqual(money(w), [9_440_000, 0, false, 8]);
+  assert.deepEqual(money(w), [10_384_000, 0, false, 8]);
 });
 test("E5 patch outside the policy fails; the model call stays charged", () => {
   const w = world({ AEO_SCENARIO: "bad-path" });
   assert.equal(drive(w).next, "FAILED");
   assert.match(order(w).reason, /protected directory/);
-  assert.deepEqual(money(w), [1_560_000, 0, false, 1]);
+  assert.deepEqual(money(w), [1_716_000, 0, false, 1]);
 });
 test("E6 tampered artefact: digest mismatch, extra file, symlink", () => {
   let w = world({ AEO_SCENARIO: "tamper" });
@@ -156,7 +156,7 @@ test("E6 tampered artefact: digest mismatch, extra file, symlink", () => {
 test("E7 cost overrun locks the budget; the next start is refused", () => {
   const w = world({ AEO_SCENARIO: "overrun" });
   assert.equal(drive(w).next, "FAILED");
-  assert.deepEqual(money(w).slice(0, 3), [7_000_000, 0, true]);
+  assert.deepEqual(money(w).slice(0, 3), [7_700_000, 0, true]);
   w.env.AEO_SCENARIO = "approve"; w.env.AEO_MOCK_BOOTSTRAP = "false"; w.env.GITHUB_RUN_ID = "next";
   assert.equal(drive(w).next, "REFUSED");
 });
@@ -176,7 +176,7 @@ test("E9 stop: switch off at start; live stop signal set after the reservation s
   assert.equal(order(w).status, "aeo:stopped");
   w = world();
   assert.equal(drive(w, { beforeReview: (x) => x.stop() }).next, "STOPPED");
-  assert.deepEqual(money(w).slice(0, 2), [1_560_000, 0], "the development call stays charged, the review call never happened");
+  assert.deepEqual(money(w).slice(0, 2), [1_716_000, 0], "the development call stays charged, the review call never happened");
 });
 test("E10 re-run: neither the gate nor the agent job can act a second time", () => {
   const w = world();
@@ -336,7 +336,7 @@ test("E20 state artefact for the pull-request mock: restores ledger and agent br
 test("E26 the remote is reachable only from the job's state directory: approve and rework still publish", () => {
   // Without that directory's configuration the address does not resolve at all, as an unauthenticated push does not.
   assert.throws(() => git(ROOT, ["ls-remote", SCOPED_URL]));
-  for (const [scenario, commits, spent] of [["approve", "1", 2_360_000], ["rework", "2", 4_720_000]]) {
+  for (const [scenario, commits, spent] of [["approve", "1", 2_596_000], ["rework", "2", 5_192_000]]) {
     const w = world({ AEO_STATE_REMOTE: SCOPED_URL, AEO_SCENARIO: scenario });
     const r = drive(w);
     assert.deepEqual([r.next, r.state], ["APPROVED", "aeo:approved"], w.log.join("\n"));
@@ -364,4 +364,48 @@ test("E27 a failed push is recorded with git's own message, without anything cre
   assert.equal(o.reason.includes(FAKE) || o.reason.includes(FAKE.slice(4)), false);
   assert.equal(o.reason.length <= 340, true);
   assert.deepEqual(money(w).slice(1), [0, false, 1], "development is settled, nothing stays reserved");
+});
+
+// ---- AEO-04b: settlement keeps "nothing sent", "count sent" and "model request sent" apart ---------
+test("E28 a count that failed or may have been sent is never booked as free", () => {
+  const settleWith = (outputs) => { const w = world(); const r = drive(w, { publishEnv: () => ({ AEO_OK: "false", AEO_USAGE: "", AEO_DIGEST: "", ...outputs }) }); return { w, r, o: order(w), res: Object.values(w.peek().reservations)[0], charges: w.peek().charges }; };
+  // Count failed, and the agent handed on the request size as its upper bound: that amount is booked.
+  let t = settleWith({ AEO_SENT: "false", AEO_NOSEND: "count", AEO_COUNTED: "60000", AEO_ERROR: "token count failed: timeout, request aborted" });
+  assert.deepEqual([t.r.next, t.o.status, t.res.state, t.res.outcome], ["FAILED", "aeo:failed", "released", "count-possibly-sent"]);
+  assert.deepEqual(money(t.w).slice(0, 3), [264_000, 0, false], "60,000 tokens at the dearest input rate plus the uplift");
+  assert.match(t.charges.at(-1).reason, /token count possibly sent, no model request \(count\)/);
+  // Count failed and no usable size arrived: nothing proves a smaller amount, the reservation is booked in full.
+  for (const counted of ["", "many", "-5", "1e9", "9999999999", "2000001", " 60000"]) {
+    t = settleWith({ AEO_SENT: "false", AEO_NOSEND: "count", AEO_COUNTED: counted });
+    assert.deepEqual([t.r.next, t.res.state, t.res.outcome, ...money(t.w).slice(0, 2)], ["FAILED", "aborted-charged", "count-unknown-size", 4_000_000, 0], JSON.stringify(counted));
+  }
+  // The count succeeded, the model request was stopped by the bound, the ceiling or a lost reservation.
+  for (const nosend of ["bound", "input-limit-count", "ledger-after-count"]) {
+    t = settleWith({ AEO_SENT: "false", AEO_NOSEND: nosend, AEO_COUNTED: "1200" });
+    assert.deepEqual([t.r.next, t.o.status, t.res.state, t.res.outcome, ...money(t.w).slice(0, 3)], ["FAILED", "aeo:failed", "released", "count-sent", 5280, 0, false], nosend);
+  }
+});
+test("E29 a stop between count and model request ends the order as stopped; the count stays booked", () => {
+  const w = world();
+  const r = drive(w, { publishEnv: () => ({ AEO_SENT: "false", AEO_OK: "false", AEO_NOSEND: "stop-after-count", AEO_COUNTED: "1200", AEO_USAGE: "", AEO_DIGEST: "", AEO_ERROR: "stop signal is set or could not be checked" }) });
+  const res = Object.values(w.peek().reservations)[0];
+  assert.deepEqual([r.next, order(w).status, res.state, res.outcome], ["STOPPED", "aeo:stopped", "released", "count-sent"]);
+  assert.deepEqual(money(w).slice(0, 3), [5280, 0, false]);
+});
+test("E30 nothing sent at all is released without a booking, whatever else the outputs claim", () => {
+  for (const nosend of ["no-key", "input-limit", "grant", "ledger"]) {
+    const w = world();
+    const r = drive(w, { publishEnv: () => ({ AEO_SENT: "false", AEO_OK: "false", AEO_NOSEND: nosend, AEO_COUNTED: "50000", AEO_USAGE: "", AEO_DIGEST: "" }) });
+    const res = Object.values(w.peek().reservations)[0];
+    assert.deepEqual([r.next, res.state, res.outcome, ...money(w).slice(0, 2)], ["FAILED", "released", "nothing-sent", 0, 0], nosend);
+  }
+});
+test("E31 usage that cannot be priced books the whole reservation and locks the budget", () => {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64");
+  for (const usage of [{ untrusted: "served by an unexpected service tier" }, { input_tokens: 9_007_199_254_740_991, output_tokens: 1 }, { input_tokens: 1, output_tokens: 1, service_tier: "priority" }]) {
+    const w = world();
+    const r = drive(w, { publishEnv: () => ({ AEO_USAGE: b64(usage) }) });
+    const res = Object.values(w.peek().reservations)[0];
+    assert.deepEqual([r.next, res.state, res.outcome, ...money(w).slice(0, 3)], ["FAILED", "settled-unknown-cost", "model-request-sent", 4_000_000, 0, true], JSON.stringify(usage));
+  }
 });

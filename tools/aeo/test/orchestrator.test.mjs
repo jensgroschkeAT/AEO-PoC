@@ -25,7 +25,7 @@ test("P1 order without rework ends approved, on the agent branch, without a merg
   assert.equal(r.merge.wouldMerge, false);
   assert.equal(s.repo.git(["rev-parse", "main"]), s.repo.baseSha, "main must not move");
   assert.deepEqual(s.repo.git(["diff", "--name-only", "main", r.headSha]).split("\n"), ["docs/aeo/poc/GLOSSARY.md"]);
-  assert.deepEqual(budget(s), [2.36, 0, false]);
+  assert.deepEqual(budget(s), [2.596, 0, false]);
   assert.equal(s.verdicts.length, 1, "verdict is published by the separate step");
 });
 test("P2 one rework, then approved", async () => {
@@ -227,7 +227,7 @@ test("F1 a cost above the reservation is booked in full and locks the budget", a
   const s = setup();
   const r = await run(s, simAgents({ patches: [GOOD], verdicts: ["APPROVE"], devUsage: devOut(600000) }));
   assert.equal(r.state, "aeo:failed");
-  assert.deepEqual(budget(s), [6, 0, true]);
+  assert.deepEqual(budget(s), [6.6, 0, true]);
   const again = await run(s, simAgents({ patches: [GOOD], verdicts: ["APPROVE"] }), { order: { id: "order-2" } });
   assert.equal(again.state, "refused", "a locked budget admits no new order");
 });
@@ -242,7 +242,7 @@ for (const [name, usage] of [["missing", null], ["negative", { input_tokens: 1, 
 test("F5 a cost figure written by the model is ignored", async () => {
   const s = setup();
   await run(s, simAgents({ patches: [GOOD], verdicts: ["APPROVE"], extra: { costUsd: 0, usageUsd: 0 } }));
-  assert.equal(budget(s)[0], 2.36);
+  assert.equal(budget(s)[0], 2.596);
 });
 test("F5 an unknown model cannot be priced: maximum booked, locked", async () => {
   const s = setup({ config: { model: { develop: "some-new-model", review: "gpt-6.1-sol" } } });
@@ -258,7 +258,7 @@ test("F2 a retried order uses fresh reservations and never reuses an id", async 
   const ids = Object.keys(s.ledger.snapshot().reservations);
   assert.equal(new Set(ids).size, ids.length);
   assert.ok(ids.some((i) => i.includes(":a1:")) && ids.some((i) => i.includes(":a2:")));
-  assert.equal(budget(s)[0], 6.36, "the failed attempt stays charged");
+  assert.equal(budget(s)[0], 6.596, "the failed attempt stays charged");
 });
 test("F2 a run that died between request and settlement blocks, then is charged on recovery", async () => {
   const s = setup();

@@ -14,7 +14,7 @@ import { validatePatch, sha256 } from "./validate-patch.mjs";
 import { orderDigest, orderKey, parseVerdict, automergeDecision, TRIGGER } from "./orchestrator.mjs";
 import { costMicro, countSurchargeMicro, runnerBoundMicro } from "./pricing.mjs";
 import { readUntrustedFile } from "./intake.mjs";
-import { runAgent, MODEL, MAX_MICRO, NOSEND } from "./agent.mjs";
+import { runAgent, MODEL, MAX_MICRO, NOTHING_SENT, COUNT_SENT, STOPPED } from "./agent.mjs";
 import * as publisher from "./publisher.mjs";
 
 const env = process.env;
@@ -23,6 +23,10 @@ const ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const MODE = env.AEO_MODE === "real" ? "real" : "mock";
 const WORK = resolve(env.AEO_WORK ?? join(env.RUNNER_TEMP ?? ".", "aeo-work"));
 const REAL_POLICIES = ["docs-poc"]; // the only policy released for real runs
+// A real order gets the initial attempt and at most this many reworks. The workflow has room for
+// three; the first real acceptance is deliberately smaller. Raising it is a code change and with it
+// a new reviewed commit (AEO_APPROVED_SHA) - never a setting.
+export const REAL_MAX_REWORK = 1;
 const STOP_REF = "refs/heads/aeo-stop"; // live stop signal: this branch exists = stop
 const JOBS_PER_RUN = 22, JOB_TIMEOUT_MIN = 10;
 const IN_REF = "refs/aeo/in", OUT_REF = "refs/aeo/out"; // transfer refs inside the state directory of one job
@@ -136,7 +140,7 @@ async function mockModel({ kind, cycle, headSha }) {
   }
   const v = SCENARIO === "reject" ? "REJECT" : SCENARIO === "rework-limit" ? "REWORK" : SCENARIO === "rework" && cycle === 0 ? "REWORK" : "APPROVE";
   const text = SCENARIO === "bad-verdict" ? "LGTM, please merge to main" : JSON.stringify({ verdict: v, reviewedSha: headSha, findings: v === "REWORK" ? ["a term is missing"] : [] });
-  return { text, usage: { input_tokens: 300000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 20000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 320000 } };
+  return { text, usage: { input_tokens: 200000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 40000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 240000 } };
 }
 
 /** Deterministic check of the order's machine-readable expectations on the whole change against the base. */
@@ -153,23 +157,44 @@ function acceptance(expect, cumulative, read) {
   return problems;
 }
 
-/** Settles the reservation of the agent step that ran before this trusted step. */
+/**
+ * Settles the reservation of the agent step that ran before this trusted step. Three outcomes are
+ * kept apart, in the ledger as well:
+ *   nothing sent                    reservation released, nothing booked
+ *   count sent or possibly sent     reservation released, the count booked as if billed - never free;
+ *                                   without a usable size for it, the whole reservation is booked
+ *   model request (possibly) sent   real cost from trusted usage, otherwise the whole reservation and a lock
+ */
 function settle(c, kind) {
   const rid = env.AEO_RID;
-  const counted = env.AEO_COUNTED === "" || env.AEO_COUNTED === undefined ? null : Number(env.AEO_COUNTED);
-  const surcharge = counted === null ? 0 : countSurchargeMicro(MODEL[kind], counted);
-  if (env.AEO_SENT === "false" && NOSEND.includes(env.AEO_NOSEND)) {
-    // Proven: no model request left. Only then is the reservation released; a count request is still booked.
-    c.ledger.abort(rid, { requestSent: false });
-    if (surcharge === null) { c.ledger.charge(MAX_MICRO[kind], `unreadable token count for ${rid}`); return c.fail(`${kind}: unreadable token count`); }
-    if (surcharge > 0) c.ledger.charge(surcharge, `token count for ${rid}`);
-    return env.AEO_NOSEND === "kill-switch" ? c.stop(`${kind} request`) : c.fail(`${kind} request was not sent (${env.AEO_NOSEND}): ${env.AEO_ERROR ?? ""}`);
+  const nosend = env.AEO_NOSEND;
+  if (env.AEO_SENT === "false" && NOTHING_SENT.includes(nosend)) {
+    c.ledger.abort(rid, { requestSent: false, outcome: "nothing-sent" });
+    return STOPPED.includes(nosend) ? c.stop(`${kind} request`) : c.fail(`${kind} request was not sent (${nosend}): ${env.AEO_ERROR ?? ""}`);
+  }
+  const counted = /^[0-9]{1,9}$/.test(env.AEO_COUNTED ?? "") ? Number(env.AEO_COUNTED) : null;
+  const surcharge = counted === null ? null : countSurchargeMicro(MODEL[kind], counted);
+  if (env.AEO_SENT === "false" && COUNT_SENT.includes(nosend)) {
+    const sure = nosend !== "count"; // a failed count may or may not have reached the provider
+    if (surcharge === null || surcharge > MAX_MICRO[kind]) {
+      // No usable size for the count: nothing proves a smaller amount, so the reservation is booked in full.
+      c.ledger.abort(rid, { requestSent: true, outcome: "count-unknown-size" });
+      return c.fail(`${kind}: token count without a usable size, full reservation charged`);
+    }
+    // Book first, release second: if this step dies in between, the reservation is still held and a
+    // recovery books it in full. The other order could release it and lose the count.
+    c.ledger.charge(surcharge, `token count ${sure ? "sent" : "possibly sent"}, no model request (${nosend}) for ${rid}`);
+    c.ledger.abort(rid, { requestSent: false, outcome: sure ? "count-sent" : "count-possibly-sent" });
+    return STOPPED.includes(nosend) ? c.stop(`${kind} request`) : c.fail(`${kind} model request was not sent (${nosend}): ${env.AEO_ERROR ?? ""}`);
   }
   // Anything else, including missing or contradictory outputs, is treated as sent.
-  if (env.AEO_SENT !== "true") { c.ledger.abort(rid); return c.fail(`${kind}: outputs missing or invalid, full reservation charged`); }
+  if (env.AEO_SENT !== "true") { c.ledger.abort(rid, { requestSent: true, outcome: "model-request-possibly-sent" }); return c.fail(`${kind}: outputs missing or invalid, full reservation charged`); }
   const usage = unb64(env.AEO_USAGE);
   const cost = usage === null ? null : costMicro(MODEL[kind], usage);
-  const settled = c.ledger.settle(rid, cost === null || surcharge === null ? null : cost + surcharge);
+  // A real model request always comes with its count; the mock models have none.
+  const countPart = counted === null && MODE !== "real" && (env.AEO_COUNTED ?? "") === "" ? 0 : surcharge;
+  const sum = cost === null || countPart === null ? null : cost + countPart;
+  const settled = c.ledger.settle(rid, Number.isSafeInteger(sum) ? sum : null, { outcome: "model-request-sent" });
   say(`${kind} settled: ${settled.actualMicro} micro-USD (${settled.state})`);
   if (settled.locked) c.fail(`budget locked after ${kind}`);
   if (env.AEO_OK !== "true") c.fail(`${kind}: ${env.AEO_ERROR ?? "no usable answer"}`);
@@ -226,7 +251,7 @@ const steps = {
     const st = store({ bootstrap: MODE === "mock" && env.AEO_MOCK_BOOTSTRAP === "true" });
     const ledger = new Ledger(st);
     let opened;
-    try { opened = ledger.openOrder(order.id, key); } catch (e) { if (e instanceof RefusedError) { out("next", "REFUSED"); exit(1, `refused: ${e.message}`); } throw e; }
+    try { opened = ledger.openOrder(order.id, key, MODE === "real" ? { maxCycles: REAL_MAX_REWORK } : {}); } catch (e) { if (e instanceof RefusedError) { out("next", "REFUSED"); exit(1, `refused: ${e.message}`); } throw e; }
     if (opened.resumed) { out("next", "NOOP"); return say(`order already ${opened.order.status}; nothing to do`); }
     const fence = opened.order.attempt;
     ledger.setStatus(order.id, "running", { headSha: null, cumulative: [], findings: [], run: { approval, codeSha: env.GITHUB_SHA, policy: policy.name, mode: MODE, runId: env.GITHUB_RUN_ID ?? "" } }, fence);
