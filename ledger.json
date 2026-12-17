@@ -1,5 +1,5 @@
 {
-  "version": 10,
+  "version": 11,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -10,7 +10,7 @@
   },
   "budget": {
     "spentMicro": 12466,
-    "reservedMicro": 0,
+    "reservedMicro": 4000000,
     "locked": false,
     "lockReason": null
   },
@@ -55,6 +55,17 @@
       },
       "actualMicro": 4000000,
       "outcome": "model-request-sent"
+    },
+    "6ae161077a9bc4be:a2:develop:0": {
+      "orderId": "poc-glossary",
+      "maxMicro": 4000000,
+      "state": "held",
+      "meta": {
+        "runId": "50089474272",
+        "runAttempt": "1",
+        "kind": "develop",
+        "cycle": 0
+      }
     }
   },
   "charges": [
