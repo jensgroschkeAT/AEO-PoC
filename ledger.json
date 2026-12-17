@@ -1,5 +1,5 @@
 {
-  "version": 6,
+  "version": 7,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -9,7 +9,7 @@
     "maxActiveOrders": 1
   },
   "budget": {
-    "spentMicro": 4000000,
+    "spentMicro": 12466,
     "reservedMicro": 0,
     "locked": true,
     "lockReason": "invalid cost reported for 83773e68ac03da9e:a1:develop:0"
@@ -61,6 +61,17 @@
     {
       "micro": 0,
       "reason": "bootstrap by jensgroschkeAT"
+    }
+  ],
+  "corrections": [
+    {
+      "reservationId": "83773e68ac03da9e:a1:develop:0",
+      "bookedMicro": 4000000,
+      "correctedMicro": 12466,
+      "deltaMicro": -3987534,
+      "by": "jensgroschkeAT",
+      "evidence": "run 50026243855 job 154212751782 log sha256 9e6e2b302364e5ded9dab6e6bf5487efd82a41d6b1b1ea3855ebec1c89ddf67d; usage sha256 fe05f0c281e021de69db132b0cd930eb2337d9d9ad516644015e035ce7f413d4; count 762; priced by 260619d9d430",
+      "version": 7
     }
   ]
 }
