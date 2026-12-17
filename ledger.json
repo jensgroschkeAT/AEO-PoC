@@ -1,5 +1,5 @@
 {
-  "version": 14,
+  "version": 15,
   "genesis": "d477b78b21754628c33ae3b8",
   "limits": {
     "capMicro": 50000000,
@@ -25,9 +25,23 @@
         "running",
         "aeo:failed",
         "running",
-        "aeo:failed"
+        "aeo:failed",
+        "running"
       ],
-      "maxCycles": 1
+      "maxCycles": 1,
+      "cumulative": [],
+      "findings": [],
+      "run": {
+        "approval": {
+          "by": "jensgroschkeAT",
+          "orderDigest": "6fbf68cb930a746e29dca1554829192f604d1d2e3e68b8ffd1cf8f707a4c05c9",
+          "revision": "6ce0085951baada64a693912e4f75e4454a12e4c"
+        },
+        "codeSha": "6ce0085951baada64a693912e4f75e4454a12e4c",
+        "policy": "docs-poc",
+        "mode": "real",
+        "runId": "50111852126"
+      }
     }
   },
   "reservations": {
